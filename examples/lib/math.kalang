@@ -1,0 +1,8 @@
+# a tiny library, used with a prefix: math.fact
+fact
+  0 ~> 1
+  n | n > 0 ~> n * fact (n - 1)
+
+square x ~> x * x
+
+_secret x ~> x

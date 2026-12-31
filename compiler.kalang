@@ -1,0 +1,1258 @@
+# kalang compiler, written in kalang: kalang -> C.
+# Reuses the lexer/parser from kalang.kalang; emits runtime.c followed
+# by generated code, the same shape compiler.py emits. Compile the
+# result with gcc/clang to get a native executable:
+#   ./kalang.py compiler.kalang examples/hello.kalang --emit-c hello.c
+#   gcc -O2 -std=gnu11 -o hello hello.c -lm
+# Options: --emit-c file.c (default: <input>.c), --runtime runtime.c
+
+use "kalang.kalang"
+
+stdlib_source_c = """
+# kalang standard library, written in kalang (seed copy)
+map
+  f [] ~> []
+  f x:xs ~> [f x] ++ map f xs
+
+filter
+  f [] ~> []
+  f x:xs ~> if f x then [x] ++ filter f xs else filter f xs
+
+fold
+  f acc [] ~> acc
+  f acc x:xs ~> fold f (f acc x) xs
+
+sum
+  [] ~> 0
+  x:xs ~> x + sum xs
+
+product
+  [] ~> 1
+  x:xs ~> x * product xs
+
+_reverse_acc
+  acc [] ~> acc
+  acc x:xs ~> _reverse_acc ([x] ++ acc) xs
+
+reverse xs ~> _reverse_acc [] xs
+
+any
+  f [] ~> false
+  f x:xs ~> f x or any f xs
+
+all
+  f [] ~> true
+  f x:xs ~> f x and all f xs
+"""
+
+# ---------- small helpers ----------
+contains_name xs name ~> any (x ~> x = name) xs
+
+add_unique xs name ~>
+  if contains_name xs name then xs else push_and xs name
+
+push_and xs value ~>
+  push xs value
+  xs
+
+append_all dst src ~> append_loop dst src 0
+
+append_loop dst src i ~>
+  if i >= len src then dst else append_step dst src i
+
+append_step dst src i ~>
+  push dst src[i]
+  append_loop dst src (i + 1)
+
+slice_list xs start end ~> slice xs start end
+
+starts_with s prefix ~> slice s 0 (len prefix) = prefix
+
+is_nap_value v ~> kalang.is_nap v
+
+kind_of_value v ~> kalang.kind_of v
+
+set_error_c state msg line ~>
+  if state["error"] = "" then store_error_c state msg line else nap
+
+store_error_c state msg line ~>
+  state["error"] = if line = 0 then msg else msg ++ " at line " ++ text line
+  nap
+
+temp_c state ~>
+  state["temp_counter"] = state["temp_counter"] + 1
+  "_t" ++ text state["temp_counter"]
+
+label_c state ~>
+  state["label_counter"] = state["label_counter"] + 1
+  "_next" ++ text state["label_counter"]
+
+# ---------- C literal formatting ----------
+octal3 b ~>
+  text (b // 64) ++ text ((b % 64) // 8) ++ text (b % 8)
+
+c_string_byte b ~>
+  if b = 34 then "\\\"" else if b = 92 then "\\\\" else if b = 10 then "\\n" else if b = 9 then "\\t" else if b = 13 then "\\r" else if b >= 32 and b < 127 then char_of_byte b else "\\" ++ octal3 b
+
+char_of_byte b ~>
+  table = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{{|}}~"
+  table[b - 32]
+
+c_string s ~> "\"" ++ join "" (map c_string_byte (bytes s)) ++ "\""
+
+byte_len s ~> len (bytes s)
+
+c_float_value v ~>
+  if kind v = "int" then text v ++ ".0" else if text v = "inf" then "INFINITY" else if text v = "-inf" then "-INFINITY" else if text v = "nan" then "NAN" else text v
+
+int64_min _ ~> 0 - 9223372036854775807 - 1
+
+int_in_range v ~> v <= 9223372036854775807 and v >= int64_min nap
+
+int_expr_c state v line ~>
+  if not int_in_range v then int_range_error state line else if v = int64_min nap then "k_int(INT64_MIN)" else "k_int(" ++ text v ++ "LL)"
+
+int_range_error state line ~>
+  set_error_c state "integer literal out of range for compiled code (compiled ints are 64-bit)" line
+  "k_int(0LL)"
+
+literal_expr_c state v line ~>
+  k = kind_of_value v
+  if k = "nap" then "k_nap()" else if k = "bool" then bool_literal v else if k = "duration" then "k_duration(" ++ c_float_value v["seconds"] ++ ")" else if k = "int" then int_expr_c state v line else if k = "float" then "k_float(" ++ c_float_value v ++ ")" else if k = "string" then "k_string_n(" ++ c_string v ++ ", " ++ text (byte_len v) ++ ")" else bad_literal_c state v line
+
+bool_literal v ~> if v then "k_bool(1)" else "k_bool(0)"
+
+bad_literal_c state v line ~>
+  set_error_c state ("cannot compile literal " ++ text v) line
+  "k_nap()"
+
+literal_init_c state v line ~>
+  k = kind_of_value v
+  if k = "nap" then "{{K_NAP, 0, 0, NULL}}" else if k = "bool" then bool_init v else if k = "int" then int_init_c state v line else if k = "float" then "{{K_FLOAT, 0, " ++ c_float_value v ++ ", NULL}}" else if k = "string" then string_init_c state v else bad_default_c state line
+
+bool_init v ~> if v then "{{K_BOOL, 1, 0, NULL}}" else "{{K_BOOL, 0, 0, NULL}}"
+
+int_init_c state v line ~>
+  if not int_in_range v then bad_default_c state line else if v = int64_min nap then "{{K_INT, INT64_MIN, 0, NULL}}" else "{{K_INT, " ++ text v ++ "LL, 0, NULL}}"
+
+bad_default_c state line ~>
+  set_error_c state "default value out of range" line
+  "{{K_NAP, 0, 0, NULL}}"
+
+string_init_c state v ~>
+  name = "_defstr" ++ text state["temp_counter"]
+  state["temp_counter"] = state["temp_counter"] + 1
+  data = bytes v
+  ascii_flag = if all (b ~> b < 128) data then "1" else "0"
+  push state["prelude"] ("static const struct {{ size_t len; int ascii; char data[" ++ text (len data + 1) ++ "]; }} " ++ name ++ " = {{ " ++ text (len data) ++ ", " ++ ascii_flag ++ ", " ++ c_string v ++ " }};")
+  "{{K_STRING, 0, 0, (void *)&" ++ name ++ "}}"
+
+# ---------- pattern names / free variables ----------
+pattern_names_c pat ~> pattern_names_into pat []
+
+pattern_names_into pat acc ~>
+  k = pat["kind"]
+  if k = "pvar" then add_unique acc pat["a"] else if k = "plist" then fold (a p ~> pattern_names_into p a) acc pat["a"] else if k = "pcons" then pattern_names_into pat["b"] (pattern_names_into pat["a"] acc) else if k = "pdict" then fold (a pair ~> pattern_names_into pair[1] a) acc pat["a"] else if k = "pstrhead" then pattern_names_into pat["b"] acc else if k = "ptag" then pattern_names_into pat["b"] acc else acc
+
+free_vars_c node bound ~> free_vars_into node bound []
+
+free_vars_into node bound acc ~>
+  k = node["kind"]
+  if k = "var" then free_var_name node bound acc else if k = "lambda" then free_lambda node bound acc else if k = "block" then free_block node["a"] bound acc else if k = "call" then free_call node bound acc else if k = "pipe" then free_vars_into node["b"] bound (free_vars_into node["a"] bound acc) else if k = "interp" then fold (a part ~> free_interp_part part bound a) acc node["a"] else if k = "list" then fold (a e ~> free_vars_into e bound a) acc node["a"] else if k = "dict" then fold (a pair ~> free_dict_pair pair bound a) acc node["a"] else if k = "range" or k = "index" then free_vars_into node["b"] bound (free_vars_into node["a"] bound acc) else if k = "bin" then free_vars_into node["c"] bound (free_vars_into node["b"] bound acc) else if k = "un" then free_vars_into node["b"] bound acc else if k = "if" then free_if node bound acc else if k = "propagate" then free_vars_into node["a"] bound acc else acc
+
+free_var_name node bound acc ~>
+  if contains_name bound node["a"] then acc else add_unique acc node["a"]
+
+free_lambda node bound acc ~>
+  params = map (p ~> p[0]["a"]) node["a"]
+  free_vars_into node["b"] (append_all (slice bound 0 (len bound)) params) acc
+
+free_block stmts bound acc ~>
+  ctx = {}
+  ctx["bound"] = slice bound 0 (len bound)
+  ctx["acc"] = acc
+  free_block_loop stmts ctx 0
+  ctx["acc"]
+
+free_block_loop stmts ctx i ~>
+  if i >= len stmts then ctx else free_block_step stmts ctx i
+
+free_block_step stmts ctx i ~>
+  stmt = stmts[i]
+  free_block_stmt stmt ctx
+  free_block_loop stmts ctx (i + 1)
+
+free_block_stmt stmt ctx ~>
+  if stmt["kind"] = "bind" then free_bind_stmt stmt ctx else if stmt["kind"] = "mutate" then free_mutate_stmt stmt ctx else free_expr_stmt stmt ctx
+
+free_bind_stmt stmt ctx ~>
+  ctx["acc"] = free_vars_into stmt["b"] ctx["bound"] ctx["acc"]
+  ctx["bound"] = append_all ctx["bound"] (pattern_names_c stmt["a"])
+  ctx
+
+free_mutate_stmt stmt ctx ~>
+  ctx["acc"] = free_vars_into stmt["a"] ctx["bound"] ctx["acc"]
+  ctx["acc"] = free_vars_into stmt["b"] ctx["bound"] ctx["acc"]
+  ctx["acc"] = free_vars_into stmt["c"] ctx["bound"] ctx["acc"]
+  ctx
+
+free_expr_stmt stmt ctx ~>
+  ctx["acc"] = free_vars_into stmt["a"] ctx["bound"] ctx["acc"]
+  ctx
+
+free_call node bound acc ~>
+  a1 = free_vars_into node["a"] bound acc
+  a2 = fold (a e ~> free_vars_into e bound a) a1 node["b"]
+  fold (a name ~> free_vars_into node["c"][name] bound a) a2 (keys node["c"])
+
+free_interp_part part bound acc ~>
+  if part["kind"] = "expr" then free_vars_into part["value"] bound acc else acc
+
+free_dict_pair pair bound acc ~>
+  free_vars_into pair[1] bound (free_vars_into pair[0] bound acc)
+
+free_if node bound acc ~>
+  free_vars_into node["c"] bound (free_vars_into node["b"] bound (free_vars_into node["a"] bound acc))
+
+# ---------- did you mean (difflib-style ratio) ----------
+common_prefix_len a b i j n ~>
+  if i + n >= len a or j + n >= len b or not (a[i + n] = b[j + n]) then n else common_prefix_len a b i j (n + 1)
+
+longest_match a b ~> longest_match_i a b 0 0
+
+longest_match_i a b i best ~>
+  if i >= len a then best else longest_match_i a b (i + 1) (longest_match_j a b i 0 best)
+
+longest_match_j a b i j best ~>
+  if j >= len b then best else longest_match_j a b i (j + 1) (max_int best (common_prefix_len a b i j 0))
+
+max_int a b ~> if a > b then a else b
+
+match_count a b ~>
+  m = longest_match a b
+  if m = 0 then 0 else match_count_at a b m
+
+match_count_at a b m ~>
+  pos = find_match_pos a b m 0
+  i = pos[0]
+  j = pos[1]
+  m + match_count (slice a 0 i) (slice b 0 j) + match_count (slice a (i + m) (len a)) (slice b (j + m) (len b))
+
+find_match_pos a b m i ~>
+  j = find_match_j a b m i 0
+  if j >= 0 then [i] ++ [j] else find_match_pos a b m (i + 1)
+
+find_match_j a b m i j ~>
+  if j >= len b then 0 - 1 else if common_prefix_len a b i j 0 >= m then j else find_match_j a b m i (j + 1)
+
+similarity a b ~>
+  if len a + len b = 0 then 1.0 else 2.0 * match_count a b / (len a + len b)
+
+did_you_mean name candidates ~>
+  ctx = {}
+  ctx["best"] = ""
+  ctx["ratio"] = 0.0
+  fold (c cand ~> consider_candidate c name cand) ctx candidates
+  if ctx["ratio"] >= 0.6 then ctx["best"] else ""
+
+consider_candidate ctx name cand ~>
+  ratio = similarity name cand
+  if ratio > ctx["ratio"] or ratio = ctx["ratio"] and cand > ctx["best"] then store_candidate ctx cand ratio else ctx
+
+store_candidate ctx cand ratio ~>
+  ctx["best"] = cand
+  ctx["ratio"] = ratio
+  ctx
+
+unbound_c state name line ~>
+  candidates = append_all (slice state["module"]["global_names"] 0 (len state["module"]["global_names"])) kalang.builtin_names
+  near = did_you_mean name candidates
+  hint = if near = "" then "" else ", did you mean " ++ near ++ "?"
+  set_error_c state ("unbound name: " ++ name ++ hint) line
+  "k_nap()"
+
+# ---------- modules ----------
+make_cmodule idx name path items ~>
+  m = {}
+  m["idx"] = idx
+  m["name"] = name
+  m["path"] = path
+  m["items"] = items
+  m["presets"] = {}
+  m["namespaces"] = {}
+  m["defs"] = {}
+  m["def_order"] = []
+  m["consts"] = []
+  m["tests"] = []
+  m["global_names"] = []
+  m["global_set"] = {}
+  m["const_names"] = []
+  collect_items m items 0
+  m
+
+collect_items m items i ~>
+  if i >= len items then m else collect_item m items i
+
+collect_item m items i ~>
+  item = items[i]
+  collect_by_kind m item
+  collect_items m items (i + 1)
+
+collect_by_kind m item ~>
+  if item["kind"] = "preset" then store_preset_c m item else if item["kind"] = "def" then store_def_c m item else if item["kind"] = "const" then push_and m["consts"] item else if item["kind"] = "test" then push_and m["tests"] item else m
+
+store_preset_c m item ~>
+  m["presets"][item["a"]] = item["b"]
+  m
+
+store_def_c m item ~>
+  if not has m["defs"] item["a"] then push m["def_order"] item["a"] else nap
+  m["defs"][item["a"]] = item
+  m
+
+byte_mode_c m ~>
+  if has m["presets"] "string_index" and m["presets"]["string_index"] = "byte" then 1 else 0
+
+global_cname m name ~> "g_m" ++ text m["idx"] ++ "_" ++ name
+
+compute_const_names m ~>
+  fold (acc item ~> append_unique_all acc (pattern_names_c item["a"])) [] m["consts"]
+
+append_unique_all acc names ~> fold add_unique acc names
+
+finish_module_names state m ~>
+  m["const_names"] = compute_const_names m
+  names = append_all (slice m["def_order"] 0 (len m["def_order"])) m["const_names"]
+  names2 = append_unique_all names state["stdlib"]["def_order"]
+  m["global_names"] = names2
+  m["global_set"] = fold (d name ~> set_true d name) {} names2
+  m
+
+set_true d name ~>
+  d[name] = true
+  d
+
+make_compiler_state _ ~>
+  s = {}
+  s["modules"] = []
+  s["cache"] = {}
+  s["loading"] = []
+  s["stdlib"] = nap
+  s["entry"] = nap
+  s["prelude"] = []
+  s["prototypes"] = []
+  s["functions"] = []
+  s["used_builtins"] = {}
+  s["temp_counter"] = 0
+  s["lambda_counter"] = 0
+  s["label_counter"] = 0
+  s["module"] = nap
+  s["scopes"] = []
+  s["error"] = ""
+  s
+
+normalize_path path ~>
+  absolute = starts_with path "/"
+  parts = split path "/"
+  ctx = {}
+  ctx["stack"] = []
+  fold (c part ~> normalize_part c part absolute) ctx parts
+  joined = join "/" ctx["stack"]
+  if absolute then "/" ++ joined else if joined = "" then "." else joined
+
+normalize_part ctx part absolute ~>
+  if part = "" or part = "." then ctx else if part = ".." then normalize_dotdot ctx absolute else push_ctx ctx part
+
+push_ctx ctx part ~>
+  push ctx["stack"] part
+  ctx
+
+normalize_dotdot ctx absolute ~>
+  stack = ctx["stack"]
+  if len stack > 0 and not (stack[len stack - 1] = "..") then pop_stack ctx else if absolute then ctx else push_ctx ctx ".."
+
+pop_stack ctx ~>
+  ctx["stack"] = slice ctx["stack"] 0 (len ctx["stack"] - 1)
+  ctx
+
+load_stdlib_c state ~>
+  result = kalang.parse_program stdlib_source_c
+  if kalang.tag_of result = "err" then load_stdlib_error state result else load_stdlib_ok state result
+
+load_stdlib_error state result ~>
+  set_error_c state (kalang.tagged_value result) 0
+  make_cmodule 0 "_stdlib" "" []
+
+load_stdlib_ok state result ~>
+  m = make_cmodule 0 "_stdlib" "" (kalang.tagged_value result)
+  m["const_names"] = compute_const_names m
+  m["global_names"] = slice m["def_order"] 0 (len m["def_order"])
+  m["global_set"] = fold (d name ~> set_true d name) {} m["global_names"]
+  state["stdlib"] = m
+  push state["modules"] m
+  m
+
+load_module_c state path ~>
+  apath = normalize_path path
+  if has state["cache"] apath then state["cache"][apath] else if contains_name state["loading"] apath then circular_use state path else load_module_fresh state apath path
+
+circular_use state path ~>
+  set_error_c state ("circular use: " ++ path) 0
+  make_cmodule 0 "_circular" path []
+
+load_module_fresh state apath path ~>
+  content = read apath
+  if kalang.tag_of content = "err" then no_such_file state path else load_module_source state apath (kalang.tagged_value content)
+
+no_such_file state path ~>
+  set_error_c state ("no such file: " ++ path) 0
+  make_cmodule 0 "_missing" path []
+
+load_module_source state apath src ~>
+  result = kalang.parse_program src
+  if kalang.tag_of result = "err" then parse_error_c state result else load_module_items state apath (kalang.tagged_value result)
+
+parse_error_c state result ~>
+  set_error_c state (kalang.tagged_value result) 0
+  make_cmodule 0 "_bad" "" []
+
+load_module_items state apath items ~>
+  m = make_cmodule (len state["modules"]) (kalang.basename_noext apath) apath items
+  state["cache"][apath] = m
+  push state["loading"] apath
+  load_uses state m items 0
+  state["loading"] = slice state["loading"] 0 (len state["loading"] - 1)
+  m["idx"] = len state["modules"]
+  push state["modules"] m
+  finish_module_names state m
+  m
+
+load_uses state m items i ~>
+  if i >= len items then m else load_use_item state m items i
+
+load_use_item state m items i ~>
+  item = items[i]
+  if item["kind"] = "use" then load_one_use state m item else nap
+  load_uses state m items (i + 1)
+
+load_one_use state m item ~>
+  sub = load_module_c state (kalang.join_path (kalang.dirname m["path"]) item["a"])
+  m["namespaces"][sub["name"]] = sub
+  m
+
+# ---------- name resolution ----------
+lookup_scope_c state name ~> lookup_scope_at state name (len state["scopes"] - 1)
+
+lookup_scope_at state name i ~>
+  if i < 0 then "" else if has state["scopes"][i] name then state["scopes"][i][name] else lookup_scope_at state name (i - 1)
+
+resolve_global_c state name ~>
+  m = state["module"]
+  if has m["defs"] name or contains_name m["const_names"] name then "k_bound(" ++ global_cname m name ++ ", " ++ c_string name ++ ", LINE)" else if has state["stdlib"]["defs"] name then "k_bound(" ++ global_cname state["stdlib"] name ++ ", " ++ c_string name ++ ", LINE)" else if has kalang.builtin_set name then mark_builtin state m name else ""
+
+mark_builtin state m name ~>
+  state["used_builtins"][text m["idx"] ++ ":" ++ name] = true
+  "g_b_m" ++ text m["idx"] ++ "_" ++ name
+
+replace_line s line ~>
+  parts = split s "LINE"
+  join (text line) parts
+
+# ---------- pattern matching ----------
+emit_match_c state pat value_expr var_map bound fail_stmt line out ~>
+  t = temp_c state
+  push out ("Value " ++ t ++ " = " ++ value_expr ++ ";")
+  emit_match_kind state pat t var_map bound fail_stmt line out
+  out
+
+emit_match_kind state pat t var_map bound fail_stmt line out ~>
+  k = pat["kind"]
+  if k = "pwild" then out else if k = "pvar" then match_pvar state pat t var_map bound fail_stmt out else if k = "plit" then match_plit state pat t fail_stmt line out else if k = "prange" then match_prange pat t fail_stmt out else if k = "plist" then match_plist state pat t var_map bound fail_stmt line out else if k = "pcons" then match_pcons state pat t var_map bound fail_stmt line out else if k = "pdict" then match_pdict state pat t var_map bound fail_stmt line out else if k = "pstrhead" then match_pstrhead state pat t var_map bound fail_stmt line out else if k = "ptag" then match_ptag state pat t var_map bound fail_stmt line out else match_bad state pat line out
+
+match_pvar state pat t var_map bound fail_stmt out ~>
+  name = pat["a"]
+  if contains_name bound name then push_and out ("if (!k_strict_equal(" ++ var_map[name] ++ ", " ++ t ++ ")) {{ " ++ fail_stmt ++ " }}") else bind_pvar pat t var_map bound out
+
+bind_pvar pat t var_map bound out ~>
+  push bound pat["a"]
+  push out (var_map[pat["a"]] ++ " = " ++ t ++ ";")
+  out
+
+match_plit state pat t fail_stmt line out ~>
+  push out ("if (!k_strict_equal(" ++ t ++ ", " ++ literal_expr_c state pat["a"] line ++ ")) {{ " ++ fail_stmt ++ " }}")
+  out
+
+match_prange pat t fail_stmt out ~>
+  push out ("if (!k_match_range(" ++ t ++ ", " ++ c_float_value pat["a"] ++ ", " ++ c_float_value pat["b"] ++ ")) {{ " ++ fail_stmt ++ " }}")
+  out
+
+match_plist state pat t var_map bound fail_stmt line out ~>
+  push out ("if (" ++ t ++ ".kind != K_LIST || ((KList *)" ++ t ++ ".ptr)->len != " ++ text (len pat["a"]) ++ ") {{ " ++ fail_stmt ++ " }}")
+  match_plist_loop state pat["a"] t var_map bound fail_stmt line out 0
+
+match_plist_loop state pats t var_map bound fail_stmt line out i ~>
+  if i >= len pats then out else match_plist_step state pats t var_map bound fail_stmt line out i
+
+match_plist_step state pats t var_map bound fail_stmt line out i ~>
+  emit_match_c state pats[i] ("((KList *)" ++ t ++ ".ptr)->items[" ++ text i ++ "]") var_map bound fail_stmt line out
+  match_plist_loop state pats t var_map bound fail_stmt line out (i + 1)
+
+match_pcons state pat t var_map bound fail_stmt line out ~>
+  push out ("if (" ++ t ++ ".kind != K_LIST || ((KList *)" ++ t ++ ".ptr)->len == 0) {{ " ++ fail_stmt ++ " }}")
+  emit_match_c state pat["a"] ("((KList *)" ++ t ++ ".ptr)->items[0]") var_map bound fail_stmt line out
+  emit_match_c state pat["b"] ("k_list_slice_copy((KList *)" ++ t ++ ".ptr, 1, (long)((KList *)" ++ t ++ ".ptr)->len)") var_map bound fail_stmt line out
+  out
+
+match_pdict state pat t var_map bound fail_stmt line out ~>
+  match_pdict_loop state pat["a"] t var_map bound fail_stmt line out 0
+
+match_pdict_loop state pairs t var_map bound fail_stmt line out i ~>
+  if i >= len pairs then out else match_pdict_step state pairs t var_map bound fail_stmt line out i
+
+match_pdict_step state pairs t var_map bound fail_stmt line out i ~>
+  key = pairs[i][0]
+  out_t = temp_c state
+  push out ("Value " ++ out_t ++ ";")
+  push out ("if (!k_dict_get(" ++ t ++ ", " ++ c_string key ++ ", " ++ text (byte_len key) ++ ", &" ++ out_t ++ ")) {{ " ++ fail_stmt ++ " }}")
+  emit_match_c state pairs[i][1] out_t var_map bound fail_stmt line out
+  match_pdict_loop state pairs t var_map bound fail_stmt line out (i + 1)
+
+match_pstrhead state pat t var_map bound fail_stmt line out ~>
+  prefix = pat["a"]
+  if not (prefix["kind"] = "plit") or not (kind_of_value prefix["a"] = "string") then push_and out ("{{ " ++ fail_stmt ++ " }}") else match_pstrhead_ok state pat prefix t var_map bound fail_stmt line out
+
+match_pstrhead_ok state pat prefix t var_map bound fail_stmt line out ~>
+  rest = temp_c state
+  push out ("Value " ++ rest ++ ";")
+  push out ("if (!k_match_str_head(" ++ t ++ ", " ++ c_string prefix["a"] ++ ", " ++ text (byte_len prefix["a"]) ++ ", &" ++ rest ++ ")) {{ " ++ fail_stmt ++ " }}")
+  emit_match_c state pat["b"] rest var_map bound fail_stmt line out
+  out
+
+match_ptag state pat t var_map bound fail_stmt line out ~>
+  tag = if pat["a"] = "ok" then "0" else "1"
+  push out ("if (" ++ t ++ ".kind != K_TAGGED || ((KTagged *)" ++ t ++ ".ptr)->tag != " ++ tag ++ ") {{ " ++ fail_stmt ++ " }}")
+  emit_match_c state pat["b"] ("((KTagged *)" ++ t ++ ".ptr)->val") var_map bound fail_stmt line out
+  out
+
+match_bad state pat line out ~>
+  set_error_c state ("cannot compile pattern " ++ pat["kind"]) line
+  out
+
+# ---------- expressions ----------
+seq_c stmts result ~> "({{ " ++ join " " stmts ++ " " ++ result ++ "; }})"
+
+expr_c state node tail ~>
+  k = node["kind"]
+  if k = "lit" then literal_expr_c state node["a"] node["line"] else if k = "var" then expr_var state node else if k = "member" then expr_member state node else if k = "interp" then expr_interp state node else if k = "list" then expr_list state node else if k = "dict" then expr_dict state node else if k = "range" then expr_range state node else if k = "lambda" then lambda_expr_c state node else if k = "if" then expr_if state node tail else if k = "block" then block_expr_c state node tail else if k = "call" then call_expr_c state node["a"] node["b"] node["c"] node["line"] tail nap false else if k = "pipe" then expr_pipe state node tail else if k = "propagate" then expr_propagate state node else if k = "index" then expr_index state node else if k = "un" then expr_un state node else if k = "bin" then expr_bin state node else expr_bad state node
+
+expr_bad state node ~>
+  set_error_c state ("cannot compile node " ++ node["kind"]) node["line"]
+  "k_nap()"
+
+expr_var state node ~>
+  scoped = lookup_scope_c state node["a"]
+  if not (scoped = "") then scoped else expr_var_global state node
+
+expr_var_global state node ~>
+  glob = resolve_global_c state node["a"]
+  if glob = "" then unbound_c state node["a"] node["line"] else replace_line glob node["line"]
+
+expr_member state node ~>
+  ns = node["a"]
+  member = node["b"]
+  line = node["line"]
+  if not has state["module"]["namespaces"] ns then member_no_ns state ns line else expr_member_in state node state["module"]["namespaces"][ns]
+
+member_no_ns state ns line ~>
+  set_error_c state ("unbound name: " ++ ns) line
+  "k_nap()"
+
+expr_member_in state node module ~>
+  ns = node["a"]
+  member = node["b"]
+  line = node["line"]
+  if starts_with member "_" then member_private state ns member line else if not has module["global_set"] member then member_unbound state ns member module line else member_bound state ns member module line
+
+member_private state ns member line ~>
+  set_error_c state (ns ++ "." ++ member ++ " is private") line
+  "k_nap()"
+
+member_unbound state ns member module line ~>
+  near = did_you_mean member module["global_names"]
+  hint = if near = "" then "" else ", did you mean " ++ ns ++ "." ++ near ++ "?"
+  set_error_c state ("unbound name: " ++ ns ++ "." ++ member ++ hint) line
+  "k_nap()"
+
+member_bound state ns member module line ~>
+  owner = if has module["defs"] member or contains_name module["const_names"] member then module else state["stdlib"]
+  "k_bound(" ++ global_cname owner member ++ ", " ++ c_string (ns ++ "." ++ member) ++ ", " ++ text line ++ ")"
+
+expr_interp state node ~>
+  ctx = {}
+  ctx["stmts"] = []
+  ctx["parts"] = []
+  fold (c part ~> interp_part_c state c part) ctx node["a"]
+  if ctx["parts"] = [] then "k_string_n(\"\", 0)" else seq_c ctx["stmts"] (concat_parts ctx["parts"] 1 ctx["parts"][0])
+
+interp_part_c state ctx part ~>
+  t = temp_c state
+  if part["kind"] = "text" then push ctx["stmts"] ("Value " ++ t ++ " = " ++ literal_expr_c state part["value"] 0 ++ ";") else push ctx["stmts"] ("Value " ++ t ++ " = k_string(k_show(" ++ expr_c state part["value"] false ++ "));")
+  push ctx["parts"] t
+  ctx
+
+concat_parts parts i acc ~>
+  if i >= len parts then acc else concat_parts parts (i + 1) ("k_string_concat(" ++ acc ++ ", " ++ parts[i] ++ ")")
+
+expr_list state node ~>
+  ctx = {}
+  ctx["stmts"] = []
+  ctx["elems"] = []
+  fold (c e ~> list_elem_c state c e) ctx node["a"]
+  arr = temp_c state
+  push ctx["stmts"] ("Value " ++ arr ++ "[] = {{" ++ join_or_nap ctx["elems"] ++ "}};")
+  seq_c ctx["stmts"] ("k_list_from(" ++ arr ++ ", " ++ text (len ctx["elems"]) ++ ")")
+
+list_elem_c state ctx e ~>
+  t = temp_c state
+  push ctx["stmts"] ("Value " ++ t ++ " = " ++ expr_c state e false ++ ";")
+  push ctx["elems"] t
+  ctx
+
+join_or_nap xs ~> if xs = [] then "k_nap()" else join ", " xs
+
+expr_dict state node ~>
+  ctx = {}
+  ctx["stmts"] = []
+  ctx["keys"] = []
+  ctx["vals"] = []
+  fold (c pair ~> dict_pair_c state c pair) ctx node["a"]
+  ka = temp_c state
+  va = temp_c state
+  push ctx["stmts"] ("Value " ++ ka ++ "[] = {{" ++ join_or_nap ctx["keys"] ++ "}};")
+  push ctx["stmts"] ("Value " ++ va ++ "[] = {{" ++ join_or_nap ctx["vals"] ++ "}};")
+  seq_c ctx["stmts"] ("k_dict_from(" ++ ka ++ ", " ++ va ++ ", " ++ text (len ctx["keys"]) ++ ", " ++ text node["line"] ++ ")")
+
+dict_pair_c state ctx pair ~>
+  kt = temp_c state
+  vt = temp_c state
+  push ctx["stmts"] ("Value " ++ kt ++ " = " ++ expr_c state pair[0] false ++ ";")
+  push ctx["stmts"] ("Value " ++ vt ++ " = " ++ expr_c state pair[1] false ++ ";")
+  push ctx["keys"] kt
+  push ctx["vals"] vt
+  ctx
+
+expr_range state node ~>
+  lt = temp_c state
+  ht = temp_c state
+  seq_c (["Value " ++ lt ++ " = " ++ expr_c state node["a"] false ++ ";"] ++ ["Value " ++ ht ++ " = " ++ expr_c state node["b"] false ++ ";"]) ("k_range(" ++ lt ++ ", " ++ ht ++ ", " ++ text node["line"] ++ ")")
+
+expr_if state node tail ~>
+  ct = temp_c state
+  cond_stmt = "Value " ++ ct ++ " = " ++ expr_c state node["a"] false ++ ";"
+  check_stmt = "if (" ++ ct ++ ".kind != K_BOOL) k_error(" ++ text node["line"] ++ ", \"if condition must be true or false\");"
+  yes = expr_c state node["b"] tail
+  no = expr_c state node["c"] tail
+  seq_c ([cond_stmt] ++ [check_stmt]) ("(" ++ ct ++ ".i ? " ++ yes ++ " : " ++ no ++ ")")
+
+expr_pipe state node tail ~>
+  rhs = node["b"]
+  if rhs["kind"] = "call" then call_expr_c state rhs["a"] rhs["b"] rhs["c"] node["line"] tail node["a"] false else call_expr_c state rhs [] {} node["line"] tail node["a"] true
+
+expr_propagate state node ~>
+  t = temp_c state
+  seq_c ["Value " ++ t ++ " = " ++ expr_c state node["a"] false ++ ";"] ("k_propagate(" ++ t ++ ", " ++ text node["line"] ++ ")")
+
+expr_index state node ~>
+  ot = temp_c state
+  kt = temp_c state
+  obj_stmt = "Value " ++ ot ++ " = " ++ expr_c state node["a"] false ++ ";"
+  key_stmt = "Value " ++ kt ++ " = " ++ expr_c state node["b"] false ++ ";"
+  seq_c ([obj_stmt] ++ [key_stmt]) ("k_index(" ++ ot ++ ", " ++ kt ++ ", " ++ text (byte_mode_c state["module"]) ++ ", " ++ text node["line"] ++ ")")
+
+expr_un state node ~>
+  if node["a"] = "not" then expr_not state node else expr_neg state node
+
+expr_not state node ~>
+  t = temp_c state
+  seq_c ["Value " ++ t ++ " = " ++ expr_c state node["b"] false ++ ";"] ("k_bool(!k_need_bool(" ++ t ++ ", \"not\", " ++ text node["line"] ++ "))")
+
+expr_neg state node ~>
+  sub = node["b"]
+  if sub["kind"] = "lit" and kind_of_value sub["a"] = "int" then int_expr_c state (0 - sub["a"]) node["line"] else expr_neg_general state node
+
+expr_neg_general state node ~>
+  t = temp_c state
+  seq_c ["Value " ++ t ++ " = " ++ expr_c state node["b"] false ++ ";"] ("k_negate(" ++ t ++ ", " ++ text node["line"] ++ ")")
+
+op_map_c op ~>
+  if op = "+" then "KOP_ADD" else if op = "-" then "KOP_SUB" else if op = "*" then "KOP_MUL" else if op = "/" then "KOP_DIV" else if op = "//" then "KOP_FLOORDIV" else if op = "%" then "KOP_MOD" else if op = "=" then "KOP_EQ" else if op = "<" then "KOP_LT" else if op = ">" then "KOP_GT" else if op = "<=" then "KOP_LE" else if op = ">=" then "KOP_GE" else "KOP_CONCAT"
+
+expr_bin state node ~>
+  if node["a"] = "and" or node["a"] = "or" then expr_bool_op state node else expr_bin_general state node
+
+expr_bool_op state node ~>
+  lt = temp_c state
+  rt = temp_c state
+  short = if node["a"] = "and" then "0" else "1"
+  left_stmt = "Value " ++ lt ++ " = " ++ expr_c state node["b"] false ++ ";"
+  bool_stmt = "int " ++ rt ++ " = k_need_bool(" ++ lt ++ ", " ++ c_string node["a"] ++ ", " ++ text node["line"] ++ ");"
+  right = expr_c state node["c"] false
+  seq_c ([left_stmt] ++ [bool_stmt]) ("(" ++ rt ++ " == " ++ short ++ " ? k_bool(" ++ short ++ ") : k_bool(k_need_bool(" ++ right ++ ", " ++ c_string node["a"] ++ ", " ++ text node["line"] ++ ")))")
+
+expr_bin_general state node ~>
+  lt = temp_c state
+  rt = temp_c state
+  left_stmt = "Value " ++ lt ++ " = " ++ expr_c state node["b"] false ++ ";"
+  right_stmt = "Value " ++ rt ++ " = " ++ expr_c state node["c"] false ++ ";"
+  seq_c ([left_stmt] ++ [right_stmt]) ("k_binary(" ++ op_map_c node["a"] ++ ", " ++ lt ++ ", " ++ rt ++ ", " ++ text node["line"] ++ ")")
+
+call_expr_c state func_node arg_nodes kwarg_nodes line tail piped pipe_only ~>
+  ctx = {}
+  ctx["stmts"] = []
+  ctx["arg_ts"] = []
+  ctx["piped_t"] = ""
+  if is_nap_value piped then nap else call_piped state ctx piped
+  func_t = temp_c state
+  push ctx["stmts"] ("Value " ++ func_t ++ " = " ++ expr_c state func_node false ++ ";")
+  if pipe_only then nap else fold (c a ~> call_arg_c state c a) ctx arg_nodes
+  if ctx["piped_t"] = "" then nap else push ctx["arg_ts"] ctx["piped_t"]
+  kw_names = keys kwarg_nodes
+  ctx["kw_ts"] = []
+  fold (c name ~> call_kwarg_c state c kwarg_nodes name) ctx kw_names
+  arr = temp_c state
+  push ctx["stmts"] ("Value " ++ arr ++ "[] = {{" ++ join_or_nap ctx["arg_ts"] ++ "}};")
+  kw_args = call_kw_args state ctx kw_names
+  fn = if tail then "k_tailcall" else "k_apply"
+  seq_c ctx["stmts"] (fn ++ "(" ++ func_t ++ ", " ++ arr ++ ", " ++ text (len ctx["arg_ts"]) ++ ", " ++ kw_args ++ ", " ++ text line ++ ")")
+
+call_piped state ctx piped ~>
+  t = temp_c state
+  push ctx["stmts"] ("Value " ++ t ++ " = " ++ expr_c state piped false ++ ";")
+  ctx["piped_t"] = t
+  ctx
+
+call_arg_c state ctx a ~>
+  t = temp_c state
+  push ctx["stmts"] ("Value " ++ t ++ " = " ++ expr_c state a false ++ ";")
+  push ctx["arg_ts"] t
+  ctx
+
+call_kwarg_c state ctx kwarg_nodes name ~>
+  t = temp_c state
+  push ctx["stmts"] ("Value " ++ t ++ " = " ++ expr_c state kwarg_nodes[name] false ++ ";")
+  push ctx["kw_ts"] t
+  ctx
+
+call_kw_args state ctx kw_names ~>
+  if kw_names = [] then "NULL, NULL, 0" else call_kw_args_named state ctx kw_names
+
+call_kw_args_named state ctx kw_names ~>
+  kwn = temp_c state
+  kwv = temp_c state
+  push ctx["stmts"] ("static const char *const " ++ kwn ++ "[] = {{" ++ join ", " (map c_string kw_names) ++ "}};")
+  push ctx["stmts"] ("Value " ++ kwv ++ "[] = {{" ++ join ", " ctx["kw_ts"] ++ "}};")
+  kwn ++ ", " ++ kwv ++ ", " ++ text (len kw_names)
+
+# ---------- blocks and lambdas ----------
+block_expr_c state node tail ~>
+  ctx = {}
+  ctx["scope"] = {}
+  ctx["bound"] = []
+  ctx["out"] = []
+  ctx["result"] = "k_nap()"
+  push state["scopes"] ctx["scope"]
+  block_loop_c state node["a"] tail ctx 0
+  state["scopes"] = slice state["scopes"] 0 (len state["scopes"] - 1)
+  seq_c ctx["out"] ctx["result"]
+
+block_loop_c state stmts tail ctx i ~>
+  if i >= len stmts then ctx else block_step_c state stmts tail ctx i
+
+block_step_c state stmts tail ctx i ~>
+  stmt = stmts[i]
+  if stmt["kind"] = "bind" then block_bind_c state stmt ctx else if stmt["kind"] = "mutate" then block_mutate_c state stmt ctx else block_expr_stmt_c state stmt tail ctx (i = len stmts - 1)
+  block_loop_c state stmts tail ctx (i + 1)
+
+block_bind_c state stmt ctx ~>
+  names = pattern_names_c stmt["a"]
+  fold (c name ~> check_rebind state c name stmt["line"]) ctx names
+  vt = temp_c state
+  push ctx["out"] ("Value " ++ vt ++ " = " ++ expr_c state stmt["b"] false ++ ";")
+  var_map = {}
+  fold (c name ~> declare_block_var state c var_map name) ctx names
+  emit_match_c state stmt["a"] vt var_map [] ("k_pattern_fail(" ++ vt ++ ", " ++ text stmt["line"] ++ ");") stmt["line"] ctx["out"]
+  fold (c name ~> store_block_var c var_map name) ctx names
+  ctx["result"] = "k_nap()"
+  ctx
+
+check_rebind state ctx name line ~>
+  if contains_name ctx["bound"] name then rebind_error state name line else ctx
+
+rebind_error state name line ~>
+  set_error_c state ("cannot rebind " ++ name) line
+  nap
+
+declare_block_var state ctx var_map name ~>
+  cvar = "v_" ++ name ++ "_" ++ text state["temp_counter"]
+  state["temp_counter"] = state["temp_counter"] + 1
+  var_map[name] = cvar
+  push ctx["out"] ("Value " ++ cvar ++ " = k_nap();")
+  ctx
+
+store_block_var ctx var_map name ~>
+  ctx["scope"][name] = var_map[name]
+  push ctx["bound"] name
+  ctx
+
+block_mutate_c state stmt ctx ~>
+  ot = temp_c state
+  kt = temp_c state
+  vt = temp_c state
+  push ctx["out"] ("Value " ++ ot ++ " = " ++ expr_c state stmt["a"] false ++ ";")
+  push ctx["out"] ("Value " ++ kt ++ " = " ++ expr_c state stmt["b"] false ++ ";")
+  push ctx["out"] ("Value " ++ vt ++ " = " ++ expr_c state stmt["c"] false ++ ";")
+  push ctx["out"] ("k_mutate(" ++ ot ++ ", " ++ kt ++ ", " ++ vt ++ ", " ++ text stmt["line"] ++ ");")
+  ctx["result"] = "k_nap()"
+  ctx
+
+block_expr_stmt_c state stmt tail ctx last ~>
+  if last then store_block_result ctx (expr_c state stmt["a"] tail) else push_block_expr state stmt ctx
+
+store_block_result ctx result ~>
+  ctx["result"] = result
+  ctx
+
+push_block_expr state stmt ctx ~>
+  push ctx["out"] ("(void)(" ++ expr_c state stmt["a"] false ++ ");")
+  ctx["result"] = "k_nap()"
+  ctx
+
+make_rule_node params guard body line ~>
+  d = {}
+  d["kind"] = "rule"
+  d["a"] = params
+  d["b"] = guard
+  d["c"] = body
+  d["line"] = line
+  d
+
+lambda_expr_c state node ~>
+  param_names = map (p ~> p[0]["a"]) node["a"]
+  free = free_vars_c node["b"] param_names
+  ctx = {}
+  ctx["captured"] = []
+  fold (c name ~> capture_free state c name node["line"]) ctx free
+  state["lambda_counter"] = state["lambda_counter"] + 1
+  cname = "fn_lambda_" ++ text state["lambda_counter"]
+  rules = [make_rule_node node["a"] nap node["b"] node["line"]]
+  saved_scopes = state["scopes"]
+  captured_scope = fold (d pair ~> store_captured d pair) {} (enumerate_pairs ctx["captured"])
+  state["scopes"] = [captured_scope]
+  function_code_c state cname "<lambda>" rules node["line"]
+  state["scopes"] = saved_scopes
+  meta = metadata_c state cname rules nap node["line"]
+  cap_exprs = join ", " (map (pair ~> pair[1]) ctx["captured"])
+  cap_part = if cap_exprs = "" then "" else ", " ++ cap_exprs
+  "k_make_func(" ++ cname ++ ", k_capture(" ++ text (len ctx["captured"]) ++ cap_part ++ "), " ++ text (len ctx["captured"]) ++ ", \"<lambda>\", " ++ text (len node["a"]) ++ ", " ++ meta["params"] ++ ", " ++ meta["defaults"] ++ ", " ++ meta["has_default"] ++ ", NULL, 0, NULL, 0)"
+
+capture_free state ctx name line ~>
+  scoped = lookup_scope_c state name
+  if not (scoped = "") then push_ctx_captured ctx name scoped else capture_global_check state ctx name line
+
+push_ctx_captured ctx name scoped ~>
+  push ctx["captured"] ([name] ++ [scoped])
+  ctx
+
+capture_global_check state ctx name line ~>
+  if resolve_global_c state name = "" then unbound_c state name line else nap
+  ctx
+
+enumerate_pairs xs ~> enumerate_loop xs 0 []
+
+enumerate_loop xs i acc ~>
+  if i >= len xs then acc else enumerate_loop xs (i + 1) (push_and acc ([text i] ++ [xs[i]]))
+
+store_captured d pair ~>
+  d[pair[1][0]] = "captured[" ++ pair[0] ++ "]"
+  d
+
+# ---------- function metadata ----------
+metadata_c state cname rules ann line ~>
+  first = rules[0]["a"]
+  param_names = map param_name_or_empty first
+  params_arr = cname ++ "_params"
+  push state["prelude"] ("static const char *const " ++ params_arr ++ "[] = {{" ++ params_init param_names ++ "}};")
+  meta = {}
+  meta["params"] = params_arr
+  add_defaults_meta state cname first line meta
+  add_annotation_meta state cname ann meta
+  meta
+
+param_name_or_empty p ~> if p[0]["kind"] = "pvar" then p[0]["a"] else ""
+
+params_init names ~>
+  if names = [] then "NULL" else join ", " (map (n ~> if n = "" then "NULL" else c_string n) names)
+
+add_defaults_meta state cname first line meta ~>
+  if any (p ~> not is_nap_value p[1]) first then defaults_meta state cname first line meta else no_defaults_meta meta
+
+no_defaults_meta meta ~>
+  meta["defaults"] = "NULL"
+  meta["has_default"] = "NULL"
+  meta
+
+defaults_meta state cname first line meta ~>
+  defaults_arr = cname ++ "_defaults"
+  inits = map (p ~> default_init_c state p line) first
+  push state["prelude"] ("static Value " ++ defaults_arr ++ "[] = {{" ++ join ", " inits ++ "}};")
+  has_arr = cname ++ "_has_default"
+  push state["prelude"] ("static const int " ++ has_arr ++ "[] = {{" ++ join ", " (map (p ~> if is_nap_value p[1] then "0" else "1") first) ++ "}};")
+  meta["defaults"] = defaults_arr
+  meta["has_default"] = has_arr
+  meta
+
+default_init_c state p line ~>
+  if is_nap_value p[1] then "{{K_NAP, 0, 0, NULL}}" else if not (p[1]["kind"] = "lit") then default_not_literal state line else literal_init_c state p[1]["a"] line
+
+default_not_literal state line ~>
+  set_error_c state "default value must be a literal" line
+  "{{K_NAP, 0, 0, NULL}}"
+
+add_annotation_meta state cname ann meta ~>
+  if is_nap_value ann then no_annotation_meta meta else annotation_meta state cname ann meta
+
+no_annotation_meta meta ~>
+  meta["arg_types"] = "NULL"
+  meta["n_arg_types"] = 0
+  meta["ret_type"] = "NULL"
+  meta
+
+annotation_meta state cname ann meta ~>
+  arg_types = ann[1]
+  if arg_types = [] then store_arg_types meta "NULL" 0 else arg_types_meta state cname arg_types meta
+  meta["ret_type"] = c_string ann[2]
+  meta
+
+store_arg_types meta arr n ~>
+  meta["arg_types"] = arr
+  meta["n_arg_types"] = n
+  meta
+
+arg_types_meta state cname arg_types meta ~>
+  arr = cname ++ "_arg_types"
+  push state["prelude"] ("static const char *const " ++ arr ++ "[] = {{" ++ join ", " (map c_string arg_types) ++ "}};")
+  store_arg_types meta arr (len arg_types)
+
+# ---------- function bodies ----------
+function_code_c state cname name rules line ~>
+  arity = len rules[0]["a"]
+  if not all (rule ~> len rule["a"] = arity) rules then arity_error state name rules else nap
+  push state["prototypes"] ("static Value " ++ cname ++ "(Value *captured, Value *args);")
+  out = ["static Value " ++ cname ++ "(Value *captured, Value *args) {{"]
+  push out "    (void)captured;"
+  fold (o rule ~> rule_code_c state o rule) out rules
+  push out ("    k_no_match(" ++ c_string name ++ ", args, " ++ text arity ++ ", " ++ text line ++ ");")
+  push out "    return k_nap();"
+  push out "}}"
+  push state["functions"] (join "\n" out)
+  arity
+
+arity_error state name rules ~>
+  set_error_c state (name ++ " has rules with different numbers of parameters") rules[0]["line"]
+  nap
+
+rule_code_c state out rule ~>
+  next_label = label_c state
+  ctx = {}
+  ctx["var_map"] = {}
+  ctx["var_order"] = []
+  fold (c param ~> declare_rule_vars state c param) ctx rule["a"]
+  push out "    {{"
+  fold (o cvar ~> push_and o ("        Value " ++ cvar ++ " = k_nap();")) out ctx["var_order"]
+  bound = []
+  match_stmts = []
+  match_params_c state rule["a"] ctx["var_map"] bound next_label rule["line"] match_stmts 0
+  fold (o stmt ~> push_and o ("        " ++ stmt)) out match_stmts
+  push state["scopes"] ctx["var_map"]
+  rule_guard_body_c state out rule next_label
+  state["scopes"] = slice state["scopes"] 0 (len state["scopes"] - 1)
+  push out "    }}"
+  push out ("    " ++ next_label ++ ": ;")
+  out
+
+declare_rule_vars state ctx param ~>
+  fold (c name ~> declare_rule_var state c name) ctx (pattern_names_c param[0])
+
+declare_rule_var state ctx name ~>
+  if has ctx["var_map"] name then ctx else declare_rule_var_new state ctx name
+
+declare_rule_var_new state ctx name ~>
+  cvar = "v_" ++ name ++ "_" ++ text state["temp_counter"]
+  state["temp_counter"] = state["temp_counter"] + 1
+  ctx["var_map"][name] = cvar
+  push ctx["var_order"] cvar
+  ctx
+
+match_params_c state params var_map bound next_label line out i ~>
+  if i >= len params then out else match_param_step state params var_map bound next_label line out i
+
+match_param_step state params var_map bound next_label line out i ~>
+  emit_match_c state params[i][0] ("args[" ++ text i ++ "]") var_map bound ("goto " ++ next_label ++ ";") line out
+  match_params_c state params var_map bound next_label line out (i + 1)
+
+rule_guard_body_c state out rule next_label ~>
+  if is_nap_value rule["b"] then nap else guard_code_c state out rule next_label
+  push out ("        return " ++ expr_c state rule["c"] true ++ ";")
+  out
+
+guard_code_c state out rule next_label ~>
+  gt = temp_c state
+  push out "        k_mute_handler();"
+  push out ("        Value " ++ gt ++ " = " ++ expr_c state rule["b"] false ++ ";")
+  push out "        k_unmute_handler();"
+  push out ("        if (" ++ gt ++ ".kind != K_BOOL) k_error(" ++ text rule["line"] ++ ", \"guard must be true or false\");")
+  push out ("        if (!" ++ gt ++ ".i) goto " ++ next_label ++ ";")
+  out
+
+# ---------- whole program ----------
+compile_to_c input_path runtime_path ~>
+  state = make_compiler_state nap
+  load_stdlib_c state
+  state["entry"] = load_module_c state input_path
+  if not (state["error"] = "") then err state["error"] else generate_c state runtime_path
+
+generate_c state runtime_path ~>
+  ctx = {}
+  ctx["init"] = []
+  ctx["test_fns"] = []
+  fold (c module ~> compile_module_defs state c module) ctx state["modules"]
+  fold (c module ~> compile_module_consts state c module) ctx state["modules"]
+  compile_entry_tests state ctx
+  globals_decl = []
+  fold (g module ~> module_globals_decl g module) globals_decl state["modules"]
+  builtin_init = []
+  fold (b module ~> module_builtin_init state globals_decl b module) builtin_init state["modules"]
+  runtime = read runtime_path
+  if kalang.tag_of runtime = "err" then err ("no such file: " ++ runtime_path) else if not (state["error"] = "") then err state["error"] else ok (assemble_c state ctx globals_decl builtin_init (kalang.tagged_value runtime))
+
+compile_module_defs state ctx module ~>
+  state["module"] = module
+  state["scopes"] = []
+  fold (c name ~> compile_one_def state c module name) ctx module["def_order"]
+  ctx
+
+compile_one_def state ctx module name ~>
+  item = module["defs"][name]
+  cname = "fn_m" ++ text module["idx"] ++ "_" ++ name
+  arity = function_code_c state cname name item["b"] item["line"]
+  meta = metadata_c state cname item["b"] item["c"] item["line"]
+  push ctx["init"] (global_cname module name ++ " = k_make_func(" ++ cname ++ ", NULL, 0, " ++ c_string name ++ ", " ++ text arity ++ ", " ++ meta["params"] ++ ", " ++ meta["defaults"] ++ ", " ++ meta["has_default"] ++ ", " ++ meta["arg_types"] ++ ", " ++ text meta["n_arg_types"] ++ ", " ++ meta["ret_type"] ++ ", 0);")
+  ctx
+
+compile_module_consts state ctx module ~>
+  state["module"] = module
+  state["scopes"] = []
+  fold (c item ~> compile_one_const state c module item) ctx module["consts"]
+  ctx
+
+compile_one_const state ctx module item ~>
+  vt = temp_c state
+  push ctx["init"] ("Value " ++ vt ++ " = " ++ expr_c state item["b"] false ++ ";")
+  var_map = fold (d name ~> store_global_var d module name) {} (pattern_names_c item["a"])
+  emit_match_c state item["a"] vt var_map [] ("k_pattern_fail(" ++ vt ++ ", " ++ text item["line"] ++ ");") item["line"] ctx["init"]
+  ctx
+
+store_global_var d module name ~>
+  d[name] = global_cname module name
+  d
+
+compile_entry_tests state ctx ~>
+  state["module"] = state["entry"]
+  state["scopes"] = []
+  compile_tests_loop state ctx state["entry"]["tests"] 0
+  ctx
+
+compile_tests_loop state ctx tests i ~>
+  if i >= len tests then ctx else compile_test_step state ctx tests i
+
+compile_test_step state ctx tests i ~>
+  item = tests[i]
+  cname = "fn_test_" ++ text i
+  push state["prototypes"] ("static Value " ++ cname ++ "(Value *captured, Value *args);")
+  body = expr_c state item["b"] false
+  push state["functions"] ("static Value " ++ cname ++ "(Value *captured, Value *args) {{" ++ "\n    (void)captured; (void)args;\n    return " ++ body ++ ";\n}}")
+  push ctx["test_fns"] ([item["a"]] ++ [cname])
+  compile_tests_loop state ctx tests (i + 1)
+
+module_globals_decl globals_decl module ~>
+  names = sort (append_unique_all (slice module["def_order"] 0 (len module["def_order"])) module["const_names"])
+  fold (g name ~> push_and g ("static Value " ++ global_cname module name ++ ";")) globals_decl names
+
+module_builtin_init state globals_decl builtin_init module ~>
+  fold (b name ~> one_builtin_init state globals_decl b module name) builtin_init (sort kalang.builtin_names)
+
+one_builtin_init state globals_decl builtin_init module name ~>
+  if has state["used_builtins"] (text module["idx"] ++ ":" ++ name) then add_builtin_init globals_decl builtin_init module name else builtin_init
+
+add_builtin_init globals_decl builtin_init module name ~>
+  push globals_decl ("static Value g_b_m" ++ text module["idx"] ++ "_" ++ name ++ ";")
+  push builtin_init ("g_b_m" ++ text module["idx"] ++ "_" ++ name ++ " = k_builtin(" ++ c_string name ++ ", " ++ text (byte_mode_c module) ++ ");")
+  builtin_init
+
+assemble_c state ctx globals_decl builtin_init runtime ~>
+  parts = []
+  push parts runtime
+  push parts "\n/* ---- generated by kalang compiler ---- */\n"
+  push parts (join "\n" state["prototypes"])
+  push parts (join "\n" state["prelude"])
+  push parts (join "\n" globals_decl)
+  push parts (join "\n\n" state["functions"])
+  push parts "static void k_init(void) {{"
+  push parts (join "\n" (map (line ~> "    " ++ line) (append_all builtin_init ctx["init"])))
+  push parts "}}"
+  push parts (tests_code_c ctx["test_fns"])
+  push parts (main_code_c state)
+  join "\n\n" parts ++ "\n"
+
+tests_code_c test_fns ~>
+  lines = ["static int k_run_tests(void) {{"]
+  push lines "    int failed = 0;"
+  fold (ls pair ~> one_test_code ls pair) lines test_fns
+  push lines ("    printf(\"%d/" ++ text (len test_fns) ++ " tests passed\\n\", " ++ text (len test_fns) ++ " - failed);")
+  push lines "    return failed ? 1 : 0;"
+  push lines "}}"
+  join "\n" lines
+
+one_test_code lines pair ~>
+  name = pair[0]
+  cname = pair[1]
+  push lines "    {{"
+  push lines "        KHandler h; h.is_function = 0; h.active = 1;"
+  push lines "        h.prev = k_handlers; k_handlers = &h;"
+  push lines "        if (setjmp(h.buf)) {{"
+  push lines "            k_handlers = h.prev;"
+  push lines ("            printf(\"FAIL %s: kalang: %s\\n\", " ++ c_string name ++ ", k_error_msg);")
+  push lines "            failed++;"
+  push lines "        }} else {{"
+  push lines ("            Value r = " ++ cname ++ "(NULL, NULL);")
+  push lines "            k_handlers = h.prev;"
+  push lines "            if (r.kind == K_BOOL && r.i) {{"
+  push lines ("                printf(\"ok %s\\n\", " ++ c_string name ++ ");")
+  push lines "            }} else {{"
+  push lines "                char *s = k_show(r);"
+  push lines ("                printf(\"FAIL %s: got %s\\n\", " ++ c_string name ++ ", s);")
+  push lines "                failed++;"
+  push lines "            }}"
+  push lines "        }}"
+  push lines "    }}"
+  lines
+
+main_code_c state ~>
+  entry = state["entry"]
+  has_main = has entry["defs"] "main" or contains_name entry["const_names"] "main"
+  lines = []
+  push lines "int main(int argc, char **argv) {{"
+  push lines "    KHandler h; h.is_function = 0; h.active = 1;"
+  push lines "    h.prev = NULL; k_handlers = &h;"
+  push lines "    if (setjmp(h.buf)) {{"
+  push lines "        fprintf(stderr, \"kalang: %s\\n\", k_error_msg);"
+  push lines "        return 1;"
+  push lines "    }}"
+  push lines "    k_init();"
+  push lines "    if (argc > 1 && strcmp(argv[1], \"--kalang-test\") == 0)"
+  push lines "        return k_run_tests();"
+  if has_main then main_call_code lines entry else main_missing_code lines
+  push lines "}}"
+  join "\n" lines
+
+main_missing_code lines ~>
+  push lines "    k_error(0, \"no main function\");"
+  push lines "    return 1;"
+  lines
+
+main_call_code lines entry ~>
+  main_global = global_cname entry "main"
+  push lines ("    if (" ++ main_global ++ ".kind != K_FUNC)")
+  push lines "        k_error(0, \"no main function\");"
+  push lines "    KList *arg_list = k_new_list();"
+  push lines "    for (int i = 1; i < argc; i++)"
+  push lines "        k_list_push_raw(arg_list, k_string(argv[i]));"
+  push lines "    Value args_value = {{K_LIST, 0, 0, arg_list}};"
+  push lines "    Value call_args[1] = {{args_value}};"
+  push lines ("    Value result = k_apply(" ++ main_global ++ ", call_args, 1, NULL, NULL, 0, 0);")
+  push lines "    if (result.kind == K_INT) return (int)result.i;"
+  push lines "    return 0;"
+  lines
+
+# ---------- CLI ----------
+compile_file_c input_path emit_c runtime_path ~>
+  result = compile_to_c input_path runtime_path
+  if kalang.tag_of result = "err" then result else write_c_file emit_c (kalang.tagged_value result)
+
+write_c_file emit_c c_source ~>
+  written = write emit_c c_source
+  if kalang.tag_of written = "err" then err ("cannot write: " ++ emit_c) else ok emit_c
+
+parse_cli args ~>
+  ctx = {}
+  ctx["input"] = ""
+  ctx["emit_c"] = ""
+  ctx["runtime"] = "runtime.c"
+  ctx["error"] = ""
+  parse_cli_loop args ctx 0
+  ctx
+
+parse_cli_loop args ctx i ~>
+  if i >= len args or not (ctx["error"] = "") then ctx else parse_cli_step args ctx i
+
+parse_cli_step args ctx i ~>
+  arg = args[i]
+  if arg = "--emit-c" then cli_value args ctx i "emit_c" else if arg = "--runtime" then cli_value args ctx i "runtime" else if starts_with arg "-" then cli_unknown ctx arg else cli_input args ctx i arg
+
+cli_value args ctx i key ~>
+  if i + 1 >= len args then cli_missing ctx args[i] else store_cli_value args ctx i key
+
+store_cli_value args ctx i key ~>
+  ctx[key] = args[i + 1]
+  parse_cli_loop args ctx (i + 2)
+
+cli_missing ctx arg ~>
+  ctx["error"] = "missing value for " ++ arg
+  ctx
+
+cli_unknown ctx arg ~>
+  ctx["error"] = "unknown argument " ++ arg
+  ctx
+
+cli_input args ctx i arg ~>
+  if ctx["input"] = "" then store_cli_input args ctx i arg else cli_unknown ctx arg
+
+store_cli_input args ctx i arg ~>
+  ctx["input"] = arg
+  parse_cli_loop args ctx (i + 1)
+
+usage_c _ ~>
+  "usage: compiler.kalang file.kalang [--emit-c file.c] [--runtime runtime.c]" ~> kana
+  1
+
+finish_compile result ~>
+  if kalang.tag_of result = "ok" then compile_ok (kalang.tagged_value result) else compile_err (kalang.tagged_value result)
+
+compile_ok emit_c ~>
+  "wrote " ++ emit_c ~> kana
+  0
+
+compile_err msg ~>
+  "kalang: " ++ msg ~> kana
+  1
+
+run_cli args ~>
+  ctx = parse_cli args
+  if not (ctx["error"] = "") then compile_err ctx["error"] else if ctx["input"] = "" then usage_c nap else run_compile ctx
+
+run_compile ctx ~>
+  emit_c = if ctx["emit_c"] = "" then kalang.basename_noext ctx["input"] ++ ".c" else ctx["emit_c"]
+  finish_compile (compile_file_c ctx["input"] emit_c ctx["runtime"])
+
+main args ~>
+  if args = [] or args[0] = "-h" or args[0] = "--help" then usage_c nap else run_cli args

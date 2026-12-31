@@ -1,0 +1,12 @@
+## Factorial, quietly.
+## Rules read top to bottom; the first match wins.
+fact: int ~> int
+  0         ~> 1
+  n | n > 0 ~> n * fact (n - 1)
+
+test "fact" ~> fact 5 = 120
+
+## Entry point. Args are the command-line words.
+main args ~>
+  name = if args = [] then "kana" else args[0]
+  "hello {name}, fact 5 = {fact 5}" ~> kana

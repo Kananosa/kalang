@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+SPEC.md
+hello
+kalang-native
+kalang-compiler
+*.c.bak

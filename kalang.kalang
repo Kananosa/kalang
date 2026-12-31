@@ -1,0 +1,1648 @@
+# kalang stage1: the interpreter, written in kalang.
+# Runs on the stage0 seed; interprets kalang programs (core subset).
+# Usage: kalang.py stage1.kalang program.kalang [args...]
+#        kalang.py stage1.kalang test program.kalang
+
+# ---------- value constructors ----------
+make_nap _ ~>
+  d = {}
+  d["__kalang"] = "nap"
+  d
+
+nap_value = make_nap nap
+
+
+make_tag tag value ~> if tag = "ok" then ok value else err value
+
+tag_of
+  ok _ ~> "ok"
+  err _ ~> "err"
+  _ ~> ""
+
+tagged_value
+  ok value ~> value
+  err msg ~> msg
+  _ ~> nap_value
+
+make_tok kind value line start end ~>
+  d = {}
+  d["kind"] = kind
+  d["value"] = value
+  d["line"] = line
+  d["start"] = start
+  d["end"] = end
+  d
+
+make_node kind a b c d line ~>
+  n = {}
+  n["kind"] = kind
+  n["a"] = a
+  n["b"] = b
+  n["c"] = c
+  n["d"] = d
+  n["line"] = line
+  n
+
+make_part kind value ~>
+  d = {}
+  d["kind"] = kind
+  d["value"] = value
+  d
+
+is_tagged v tag ~> kind_of v = tag
+
+kind_of v ~> if kind v = "dict" and has v "__kalang" then v["__kalang"] else kind v
+
+is_nap v ~> is_tagged v "nap"
+
+show_value v ~>
+  k = kind_of v
+  if k = "nap" then "nap" else if k = "string" then v else if k = "list" then "[" ++ join " " (map show_quoted v) ++ "]" else if k = "dict" then show_dict v else if k = "ok" or k = "err" then k ++ " " ++ show_quoted (tagged_value v) else if k = "function" or k = "builtin" then "<function " ++ v["name"] ++ ">" else if k = "duration" then text v["seconds"] ++ "s" else text v
+
+show_quoted v ~> if kind_of v = "string" then "\"" ++ v ++ "\"" else show_value v
+
+show_dict d ~>
+  parts = map (k ~> "\"" ++ k ++ "\" " ++ show_quoted d[k]) (keys d)
+  "{{" ++ join " " parts ++ "}"
+
+strict_eq a b ~>
+  ka = kind_of a
+  kb = kind_of b
+  if not (ka = kb) then false else if ka = "list" then list_eq a b else if ka = "dict" then dict_eq a b else if ka = "ok" or ka = "err" then strict_eq (tagged_value a) (tagged_value b) else if ka = "nap" then true else a = b
+
+list_eq a b ~> len a = len b and all (pair ~> strict_eq pair[0] pair[1]) (zip_pairs a b)
+
+zip_pairs a b ~>
+  if a = [] or b = [] then [] else [[a[0]] ++ [b[0]]] ++ zip_pairs (slice a 1 (len a)) (slice b 1 (len b))
+
+dict_eq a b ~> len (keys a) = len (keys b) and all (k ~> has b k and strict_eq a[k] b[k]) (keys a)
+
+# ---------- lexer ----------
+is_digit c ~> c >= "0" and c <= "9"
+
+is_alpha c ~> c >= "a" and c <= "z" or c >= "A" and c <= "Z" or c = "_"
+
+is_ident_char c ~> is_alpha c or is_digit c
+
+is_space c ~> c = " " or c = "\t" or c = "\r"
+
+starts_at src i text ~> slice src i (i + len text) = text
+
+char_in c s ~> contains s c
+
+lex_all src ~> lex_loop src 0 1 []
+
+lex_loop src i line acc ~>
+  if i >= len src then finish_lex src i line acc else lex_more src i line acc
+
+finish_lex src i line acc ~>
+  push acc (make_tok "eof" nap_value line i i)
+  acc
+
+lex_more src i line acc ~>
+  state = lex_step src i line acc
+  lex_loop src state[0] state[1] acc
+
+lex_step src i line acc ~>
+  if i >= len src then lex_eof src i line acc else lex_dispatch src i line acc (src[i])
+
+lex_eof src i line acc ~>
+  push acc (make_tok "eof" nap_value line i i)
+  [i] ++ [line]
+
+lex_dispatch src i line acc c ~>
+  if c = "\n" then [i + 1] ++ [line + 1] else if is_space c then [i + 1] ++ [line] else if c = "#" then skip_comment src i line else if c = "\"" then lex_string src i line acc else if is_digit c then lex_number src i line acc else if is_alpha c then lex_ident src i line acc else lex_symbol src i line acc
+
+skip_comment src i line ~>
+  if i >= len src or src[i] = "\n" then [i] ++ [line] else skip_comment src (i + 1) line
+
+scan_ident src i ~> if i < len src and is_ident_char (src[i]) then scan_ident src (i + 1) else i
+
+lex_ident src i line acc ~>
+  j = scan_ident src i
+  push acc (make_tok "ident" (slice src i j) line i j)
+  [j] ++ [line]
+
+scan_digits src i ~> if i < len src and is_digit (src[i]) then scan_digits src (i + 1) else i
+
+lex_number src i line acc ~>
+  j = scan_digits src i
+  k = if j + 1 < len src and src[j] = "." and is_digit (src[j + 1]) then scan_digits src (j + 1) else j
+  unit = duration_unit src k
+  if unit[0] > 0 then lex_duration src i line acc k unit else lex_plain_number src i line acc k
+
+duration_unit src k ~>
+  if starts_at src k "ms" and not ident_at src (k + 2) then [2] ++ [0.001] else if starts_at src k "s" and not ident_at src (k + 1) then [1] ++ [1.0] else if starts_at src k "m" and not ident_at src (k + 1) then [1] ++ [60.0] else if starts_at src k "h" and not ident_at src (k + 1) then [1] ++ [3600.0] else [0] ++ [0.0]
+
+ident_at src i ~> i < len src and is_ident_char (src[i])
+
+lex_duration src i line acc k unit ~>
+  value = num (slice src i k)?
+  push acc (make_tok "duration" (value * unit[1]) line i (k + unit[0]))
+  [k + unit[0]] ++ [line]
+
+lex_plain_number src i line acc k ~>
+  value = num (slice src i k)?
+  push acc (make_tok "num" value line i k)
+  [k] ++ [line]
+
+lex_symbol src i line acc ~>
+  two = slice src i (i + 2)
+  if two = "~>" or two = "++" or two = "//" or two = ".." or two = "<=" or two = ">=" then lex_two_symbol src i line acc two else lex_one_symbol src i line acc
+
+lex_two_symbol src i line acc two ~>
+  push acc (make_tok "sym" two line i (i + 2))
+  [i + 2] ++ [line]
+
+lex_one_symbol src i line acc ~>
+  c = src[i]
+  if char_in c "=<>+-*/%|:[]{{}}().?" then lex_push_symbol src i line acc c else lex_bad_char src i line acc c
+
+lex_push_symbol src i line acc c ~>
+  push acc (make_tok "sym" c line i (i + 1))
+  [i + 1] ++ [line]
+
+lex_bad_char src i line acc c ~>
+  push acc (make_tok "error" ("unexpected character: " ++ c) line i (i + 1))
+  [i + 1] ++ [line]
+
+lex_string src i line acc ~>
+  triple = starts_at src i "\"\"\""
+  start = if triple then i + 3 else i + 1
+  state = scan_string src start line triple [] []
+  push acc (make_tok "str" state[2] line i state[0])
+  [state[0]] ++ [state[1]]
+
+scan_string src i line triple parts buf ~>
+  if i >= len src then finish_string i line parts buf else scan_string_char src i line triple parts buf (src[i])
+
+finish_string i line parts buf ~>
+  flush_buf parts buf
+  [i] ++ [line] ++ [parts]
+
+flush_buf parts buf ~>
+  if buf = [] then nap_value else push parts (make_part "text" (join "" buf))
+
+scan_string_char src i line triple parts buf c ~>
+  if triple and starts_at src i "\"\"\"" then finish_string (i + 3) line parts buf else if not triple and c = "\"" then finish_string (i + 1) line parts buf else if c = "\\" and i + 1 < len src then scan_escape src i line triple parts buf else if c = "{{" then scan_interp src i line triple parts buf else if c = "}" and starts_at src i "}}}}" then scan_brace_escape src i line triple parts buf "}}" else scan_plain_char src i line triple parts buf c
+
+scan_escape src i line triple parts buf ~>
+  e = src[i + 1]
+  decoded = if e = "n" then "\n" else if e = "t" then "\t" else if e = "r" then "\r" else e
+  push buf decoded
+  scan_string src (i + 2) line triple parts buf
+
+scan_interp src i line triple parts buf ~>
+  if starts_at src i "{{{{" then scan_brace_escape src i line triple parts buf "{{" else scan_interp_expr src i line triple parts buf
+
+scan_brace_escape src i line triple parts buf ch ~>
+  push buf ch
+  scan_string src (i + 2) line triple parts buf
+
+scan_interp_expr src i line triple parts buf ~>
+  j = find_close_brace src (i + 1)
+  flush_buf parts buf
+  push parts (make_part "expr" (slice src (i + 1) j))
+  scan_string src (j + 1) line triple parts []
+
+find_close_brace src i ~> if i >= len src or src[i] = "}" then i else find_close_brace src (i + 1)
+
+scan_plain_char src i line triple parts buf c ~>
+  push buf c
+  scan_string src (i + 1) (if c = "\n" then line + 1 else line) triple parts buf
+
+# ---------- logical lines ----------
+make_line indent text no ~>
+  d = {}
+  d["indent"] = indent
+  d["text"] = text
+  d["no"] = no
+  d
+
+trim_left s ~>
+  i = scan_spaces s 0
+  slice s i (len s)
+
+scan_spaces s i ~> if i < len s and is_space (s[i]) then scan_spaces s (i + 1) else i
+
+trim_right s ~>
+  j = scan_spaces_back s (len s)
+  slice s 0 j
+
+scan_spaces_back s j ~> if j > 0 and is_space (s[j - 1]) then scan_spaces_back s (j - 1) else j
+
+strip_text s ~> trim s
+
+expand_tabs s ~> join "" (map (c ~> if c = "\t" then "  " else c) (chars s))
+
+count_indent s ~> scan_spaces s 0
+
+split_physical src ~> split src "\n"
+
+split_physical_loop src start i acc ~>
+  if i >= len src then finish_physical src start acc else if src[i] = "\n" then split_at_newline src start i acc else split_physical_loop src start (i + 1) acc
+
+finish_physical src start acc ~>
+  push acc (slice src start (len src))
+  acc
+
+split_at_newline src start i acc ~>
+  push acc (slice src start i)
+  split_physical_loop src (i + 1) (i + 1) acc
+
+count_triple s i acc ~>
+  if i >= len s then acc else if starts_at s i "\"\"\"" then count_triple s (i + 3) (acc + 1) else count_triple s (i + 1) acc
+
+bracket_depth s ~> scan_depth s 0 0 false false
+
+scan_depth s i depth in_str escape ~>
+  if i >= len s then depth else scan_depth_char s i depth in_str escape (s[i])
+
+scan_depth_char s i depth in_str escape c ~>
+  if escape then scan_depth s (i + 1) depth in_str false else if in_str and c = "\\" then scan_depth s (i + 1) depth in_str true else if c = "\"" then scan_depth s (i + 1) depth (not in_str) false else if in_str then scan_depth s (i + 1) depth in_str false else if c = "#" then depth else scan_depth_bracket s i depth c
+
+scan_depth_bracket s i depth c ~>
+  next_depth = if c = "(" or c = "[" or c = "{{" then depth + 1 else if c = ")" or c = "]" or c = "}" then depth - 1 else depth
+  scan_depth s (i + 1) next_depth false false
+
+has_brackets text ~> contains text "[" or contains text "{{" or contains text "(" or contains text "]" or contains text "}" or contains text ")"
+
+logical_lines src ~> process_lines (split_physical src) 0 [] nap_value 0 0 false
+
+process_lines phys i acc current start_no indent triple ~>
+  if i >= len phys then finish_lines acc current start_no indent else process_one_line phys i acc current start_no indent triple
+
+finish_lines acc current start_no indent ~>
+  if is_nap current then acc else push_line acc current start_no indent
+
+push_line acc text start_no indent ~>
+  push acc (make_line indent text start_no)
+  acc
+
+process_one_line phys i acc current start_no indent triple ~>
+  raw = expand_tabs phys[i]
+  if is_nap current then start_logical phys i acc raw else continue_logical phys i acc current start_no indent triple raw
+
+start_logical phys i acc raw ~>
+  text = strip_text raw
+  triple = contains text "\"\"\"" and count_triple text 0 0 % 2 = 1
+  if text = "" or starts_at text 0 "#" then process_lines phys (i + 1) acc nap_value 0 0 false else if triple or has_brackets text and bracket_depth text > 0 then process_lines phys (i + 1) acc text (i + 1) (count_indent raw) triple else emit_start phys i acc raw text
+
+emit_start phys i acc raw text ~>
+  push acc (make_line (count_indent raw) text (i + 1))
+  process_lines phys (i + 1) acc nap_value 0 0 false
+
+continue_logical phys i acc current start_no indent triple raw ~>
+  joined = if triple then current ++ "\n" ++ raw else current ++ " " ++ strip_text raw
+  now_triple = if contains raw "\"\"\"" and count_triple raw 0 0 % 2 = 1 then not triple else triple
+  if now_triple or bracket_depth joined > 0 then process_lines phys (i + 1) acc joined start_no indent now_triple else emit_logical phys i acc joined start_no indent
+
+emit_logical phys i acc text start_no indent ~>
+  push acc (make_line indent text start_no)
+  process_lines phys (i + 1) acc nap_value 0 0 false
+
+# ---------- parser state ----------
+make_parser toks line ~>
+  d = {}
+  d["toks"] = toks
+  d["pos"] = 0
+  d["line"] = line
+  d["error"] = nap_value
+  d
+
+min_int a b ~> if a < b then a else b
+
+peek_at p offset ~> if p["pos"] + offset < len p["toks"] then p["toks"][p["pos"] + offset] else p["toks"][len p["toks"] - 1]
+
+peek_tok p ~> peek_at p 0
+
+next_tok p ~>
+  t = peek_tok p
+  p["pos"] = p["pos"] + 1
+  t
+
+at_sym p sym ~>
+  t = peek_tok p
+  t["kind"] = "sym" and t["value"] = sym
+
+at_kw p kw ~>
+  t = peek_tok p
+  t["kind"] = "ident" and t["value"] = kw
+
+set_error p msg ~>
+  if is_nap p["error"] then assign_error p msg else nap_value
+
+assign_error p msg ~>
+  p["error"] = msg ++ " at line " ++ text p["line"]
+  nap_value
+
+expect_sym p sym ~>
+  if at_sym p sym then next_tok p else expect_fail p ("expected " ++ sym)
+
+expect_kw p kw ~>
+  if at_kw p kw then next_tok p else expect_fail p ("expected " ++ kw)
+
+expect_fail p msg ~>
+  set_error p msg
+  peek_tok p
+
+lex_all_at src line ~> lex_loop src 0 line []
+
+parse_expr_text text line ~>
+  p = make_parser (lex_all_at text line) line
+  node = parse_pipe p
+  if not is_nap p["error"] then make_tag "err" p["error"] else if (peek_tok p)["kind"] = "eof" then make_tag "ok" node else make_tag "err" ("unexpected " ++ text ((peek_tok p)["value"]) ++ " at line " ++ text line)
+
+parse_expr_toks toks line ~>
+  full = if toks[len toks - 1]["kind"] = "eof" then toks else toks ++ [make_tok "eof" nap_value line 0 0]
+  p = make_parser full line
+  node = parse_pipe p
+  if not is_nap p["error"] then make_tag "err" p["error"] else if (peek_tok p)["kind"] = "eof" then make_tag "ok" node else make_tag "err" ("unexpected " ++ text ((peek_tok p)["value"]) ++ " at line " ++ text line)
+
+# ---------- expression parser ----------
+parse_pipe p ~>
+  node = parse_or p
+  pipe_loop p node
+
+pipe_loop p node ~>
+  if at_sym p "~>" then pipe_step p node else node
+
+pipe_step p node ~>
+  next_tok p
+  rhs = parse_or p
+  pipe_loop p (make_node "pipe" node rhs nap_value nap_value p["line"])
+
+parse_binary p sub ops ~>
+  node = sub p
+  binary_loop p sub ops node
+
+binary_loop p sub ops node ~>
+  t = peek_tok p
+  if (t["kind"] = "sym" or t["kind"] = "ident") and any (op ~> op = t["value"]) ops then binary_step p sub ops node t else node
+
+binary_step p sub ops node t ~>
+  next_tok p
+  rhs = sub p
+  binary_loop p sub ops (make_node "bin" t["value"] node rhs nap_value p["line"])
+
+parse_or p ~> parse_binary p parse_and ["or"]
+
+parse_and p ~> parse_binary p parse_cmp ["and"]
+
+parse_cmp p ~> parse_binary p parse_concat ["=" "<" ">" "<=" ">="]
+
+parse_concat p ~> parse_binary p parse_add ["++"]
+
+parse_add p ~> parse_binary p parse_mul ["+" "-"]
+
+parse_mul p ~> parse_binary p parse_unary ["*" "/" "//" "%"]
+
+parse_unary p ~>
+  if at_kw p "not" then unary_node p "not" else if at_sym p "-" then unary_node p "-" else parse_postfix p
+
+unary_node p op ~>
+  next_tok p
+  make_node "un" op (parse_unary p) nap_value nap_value p["line"]
+
+parse_postfix p ~>
+  node = parse_call p
+  postfix_loop p node
+
+postfix_loop p node ~>
+  t = peek_tok p
+  prev = p["toks"][p["pos"] - 1]
+  if t["kind"] = "sym" and t["value"] = "[" and t["start"] = prev["end"] then postfix_index p node else if t["kind"] = "sym" and t["value"] = "?" and t["start"] = prev["end"] then postfix_propagate p node else if t["kind"] = "sym" and t["value"] = ".." then postfix_range p node else node
+
+postfix_index p node ~>
+  next_tok p
+  idx = parse_pipe p
+  expect_sym p "]"
+  postfix_loop p (make_node "index" node idx nap_value nap_value p["line"])
+
+postfix_propagate p node ~>
+  next_tok p
+  postfix_loop p (make_node "propagate" node nap_value nap_value nap_value p["line"])
+
+postfix_range p node ~>
+  next_tok p
+  hi = parse_unary p
+  postfix_loop p (make_node "range" node hi nap_value nap_value p["line"])
+
+starts_argument t ~>
+  if t["kind"] = "num" or t["kind"] = "str" or t["kind"] = "duration" then true else if t["kind"] = "ident" and not (t["value"] = "then" or t["value"] = "else" or t["value"] = "and" or t["value"] = "or") then true else t["kind"] = "sym" and (t["value"] = "[" or t["value"] = "{{" or t["value"] = "(")
+
+parse_call p ~>
+  node = parse_primary p
+  if node["kind"] = "lit" or node["kind"] = "list" or node["kind"] = "dict" or node["kind"] = "interp" or node["kind"] = "range" then node else call_loop p node [] {}
+
+call_loop p node args kwargs ~>
+  t = peek_tok p
+  if is_named_arg p t then call_named p node args kwargs t else if starts_argument t and not glued_bracket p t then call_arg p node args kwargs else finish_call p node args kwargs
+
+glued_bracket p t ~>
+  prev = p["toks"][p["pos"] - 1]
+  t["kind"] = "sym" and (t["value"] = "[" or t["value"] = "{{" or t["value"] = "(") and t["start"] = prev["end"]
+
+is_named_arg p t ~>
+  eq = peek_at p 1
+  val = peek_at p 2
+  t["kind"] = "ident" and eq["kind"] = "sym" and eq["value"] = "=" and eq["start"] = t["end"] and val["start"] = eq["end"]
+
+call_named p node args kwargs t ~>
+  next_tok p
+  next_tok p
+  kwargs[t["value"]] = parse_argument p
+  call_loop p node args kwargs
+
+call_arg p node args kwargs ~>
+  push args (parse_argument p)
+  call_loop p node args kwargs
+
+finish_call p node args kwargs ~>
+  if args = [] and keys kwargs = [] then node else make_node "call" node args kwargs nap_value p["line"]
+
+parse_argument p ~>
+  node = parse_primary p
+  argument_loop p node
+
+argument_loop p node ~>
+  t = peek_tok p
+  prev = p["toks"][p["pos"] - 1]
+  if t["kind"] = "sym" and t["value"] = "[" and t["start"] = prev["end"] then argument_index p node else if t["kind"] = "sym" and t["value"] = ".." then argument_range p node else node
+
+argument_index p node ~>
+  next_tok p
+  idx = parse_pipe p
+  expect_sym p "]"
+  argument_loop p (make_node "index" node idx nap_value nap_value p["line"])
+
+argument_range p node ~>
+  next_tok p
+  hi = parse_primary p
+  argument_loop p (make_node "range" node hi nap_value nap_value p["line"])
+
+make_duration seconds ~>
+  d = {}
+  d["__kalang"] = "duration"
+  d["seconds"] = seconds
+  d
+
+parse_primary p ~>
+  t = next_tok p
+  if t["kind"] = "num" then make_node "lit" t["value"] nap_value nap_value nap_value p["line"] else if t["kind"] = "duration" then make_node "lit" (make_duration t["value"]) nap_value nap_value nap_value p["line"] else if t["kind"] = "str" then string_node p t else if t["kind"] = "ident" then ident_node p t else if t["kind"] = "sym" and t["value"] = "(" then paren_node p else if t["kind"] = "sym" and t["value"] = "[" then list_node p else if t["kind"] = "sym" and t["value"] = "{{" then dict_node p else bad_primary p t
+
+bad_primary p t ~>
+  set_error p ("unexpected " ++ text t["value"])
+  make_node "lit" nap_value nap_value nap_value nap_value p["line"]
+
+string_node p t ~>
+  parts = t["value"]
+  if all (part ~> part["kind"] = "text") parts then make_node "lit" (join "" (map (part ~> part["value"]) parts)) nap_value nap_value nap_value p["line"] else make_node "interp" (convert_parts p parts) nap_value nap_value nap_value p["line"]
+
+convert_parts p parts ~> map (part ~> convert_part p part) parts
+
+convert_part p part ~>
+  if part["kind"] = "text" then part else convert_expr_part p part
+
+convert_expr_part p part ~>
+  result = parse_expr_text part["value"] p["line"]
+  if is_tagged result "ok" then make_part "expr" (tagged_value result) else convert_expr_fail p result
+
+convert_expr_fail p result ~>
+  set_error p (tagged_value result)
+  make_part "text" ""
+
+ident_node p t ~>
+  if t["value"] = "true" then make_node "lit" true nap_value nap_value nap_value p["line"] else if t["value"] = "false" then make_node "lit" false nap_value nap_value nap_value p["line"] else if t["value"] = "nap" then make_node "lit" nap_value nap_value nap_value nap_value p["line"] else if t["value"] = "if" then if_node p else if is_keyword t["value"] then bad_primary p t else member_or_var p t
+
+is_keyword s ~> any (k ~> k = s) ["if" "then" "else" "and" "or" "not" "true" "false" "nap" "use" "preset" "test"]
+
+member_or_var p t ~>
+  if at_sym p "." and (peek_at p 1)["kind"] = "ident" then member_node p t else make_node "var" t["value"] nap_value nap_value nap_value p["line"]
+
+member_node p t ~>
+  next_tok p
+  member = next_tok p
+  make_node "member" t["value"] member["value"] nap_value nap_value p["line"]
+
+if_node p ~>
+  cond = parse_pipe p
+  expect_kw p "then"
+  yes = parse_pipe p
+  expect_kw p "else"
+  no = parse_pipe p
+  make_node "if" cond yes no nap_value p["line"]
+
+paren_node p ~>
+  save = p["pos"]
+  params = scan_lambda_params p []
+  if not (params = []) and at_sym p "~>" then lambda_node p params else grouped_node p save
+
+scan_lambda_params p acc ~>
+  t = peek_tok p
+  if t["kind"] = "ident" and not is_keyword t["value"] then scan_lambda_more p acc t else acc
+
+scan_lambda_more p acc t ~>
+  next_tok p
+  push acc t["value"]
+  scan_lambda_params p acc
+
+lambda_node p params ~>
+  next_tok p
+  body = parse_pipe p
+  expect_sym p ")"
+  pats = map (name ~> [make_node "pvar" name nap_value nap_value nap_value p["line"]] ++ [nap_value]) params
+  make_node "lambda" pats body nap_value nap_value p["line"]
+
+grouped_node p save ~>
+  p["pos"] = save
+  node = parse_pipe p
+  expect_sym p ")"
+  node
+
+list_node p ~>
+  elems = []
+  list_loop p elems
+  make_node "list" elems nap_value nap_value nap_value p["line"]
+
+list_loop p elems ~>
+  if at_sym p "]" then next_tok p else list_more p elems
+
+list_more p elems ~>
+  push elems (parse_pipe p)
+  if (peek_tok p)["kind"] = "eof" then set_error p "unterminated list" else list_loop p elems
+
+dict_node p ~>
+  pairs = []
+  dict_loop p pairs
+  make_node "dict" pairs nap_value nap_value nap_value p["line"]
+
+dict_loop p pairs ~>
+  if at_sym p "}" then next_tok p else dict_more p pairs
+
+dict_more p pairs ~>
+  key = parse_argument p
+  val = parse_pipe p
+  push pairs ([key] ++ [val])
+  if (peek_tok p)["kind"] = "eof" then set_error p "unterminated dict" else dict_loop p pairs
+
+# ---------- pattern parser ----------
+parse_params p ~>
+  acc = []
+  params_loop p acc
+  acc
+
+params_loop p acc ~>
+  if (peek_tok p)["kind"] = "eof" then acc else params_more p acc
+
+params_more p acc ~>
+  pat = parse_pattern p
+  default = param_default p pat
+  push acc ([pat] ++ [default])
+  params_loop p acc
+
+param_default p pat ~>
+  prev = p["toks"][p["pos"] - 1]
+  if pat["kind"] = "pvar" and at_sym p "=" and (peek_tok p)["start"] = prev["end"] then read_default p else nap_value
+
+read_default p ~>
+  next_tok p
+  parse_literal_expr p
+
+parse_literal_expr p ~>
+  t = next_tok p
+  if t["kind"] = "num" then make_node "lit" t["value"] nap_value nap_value nap_value p["line"] else if t["kind"] = "str" then make_node "lit" (join "" (map (part ~> part["value"]) t["value"])) nap_value nap_value nap_value p["line"] else if t["value"] = "true" then make_node "lit" true nap_value nap_value nap_value p["line"] else if t["value"] = "false" then make_node "lit" false nap_value nap_value nap_value p["line"] else if t["value"] = "nap" then make_node "lit" nap_value nap_value nap_value nap_value p["line"] else if t["value"] = "-" then neg_literal p else bad_literal p
+
+neg_literal p ~>
+  inner = parse_literal_expr p
+  make_node "lit" (0 - inner["a"]) nap_value nap_value nap_value p["line"]
+
+bad_literal p ~>
+  set_error p "default value must be a literal"
+  make_node "lit" nap_value nap_value nap_value nap_value p["line"]
+
+parse_pattern p ~>
+  pat = parse_pattern_primary p
+  if at_sym p ":" then cons_pattern p pat else if at_sym p "++" then strhead_pattern p pat else pat
+
+cons_pattern p pat ~>
+  next_tok p
+  make_node "pcons" pat (parse_pattern p) nap_value nap_value p["line"]
+
+strhead_pattern p pat ~>
+  next_tok p
+  make_node "pstrhead" pat (parse_pattern p) nap_value nap_value p["line"]
+
+parse_pattern_primary p ~>
+  t = next_tok p
+  if t["kind"] = "num" then num_pattern p t else if t["kind"] = "str" then make_node "plit" (join "" (map (part ~> part["value"]) t["value"])) nap_value nap_value nap_value p["line"] else if t["kind"] = "ident" then ident_pattern p t else if t["value"] = "-" then neg_pattern p else if t["value"] = "[" then list_pattern p else if t["value"] = "{{" then dict_pattern p else if t["value"] = "(" then paren_pattern p else bad_pattern p t
+
+num_pattern p t ~>
+  if at_sym p ".." then range_pattern p t else make_node "plit" t["value"] nap_value nap_value nap_value p["line"]
+
+range_pattern p t ~>
+  next_tok p
+  hi = next_tok p
+  make_node "prange" t["value"] hi["value"] nap_value nap_value p["line"]
+
+ident_pattern p t ~>
+  if t["value"] = "_" then make_node "pwild" nap_value nap_value nap_value nap_value p["line"] else if t["value"] = "true" then make_node "plit" true nap_value nap_value nap_value p["line"] else if t["value"] = "false" then make_node "plit" false nap_value nap_value nap_value p["line"] else if t["value"] = "nap" then make_node "plit" nap_value nap_value nap_value nap_value p["line"] else if t["value"] = "ok" or t["value"] = "err" then make_node "ptag" t["value"] (parse_pattern_primary p) nap_value nap_value p["line"] else make_node "pvar" t["value"] nap_value nap_value nap_value p["line"]
+
+neg_pattern p ~>
+  inner = parse_pattern_primary p
+  make_node "plit" (0 - inner["a"]) nap_value nap_value nap_value p["line"]
+
+list_pattern p ~>
+  pats = []
+  list_pattern_loop p pats
+  make_node "plist" pats nap_value nap_value nap_value p["line"]
+
+list_pattern_loop p pats ~>
+  if at_sym p "]" then next_tok p else list_pattern_more p pats
+
+list_pattern_more p pats ~>
+  push pats (parse_pattern p)
+  list_pattern_loop p pats
+
+dict_pattern p ~>
+  pairs = []
+  dict_pattern_loop p pairs
+  make_node "pdict" pairs nap_value nap_value nap_value p["line"]
+
+dict_pattern_loop p pairs ~>
+  if at_sym p "}" then next_tok p else dict_pattern_more p pairs
+
+dict_pattern_more p pairs ~>
+  key_tok = next_tok p
+  key = join "" (map (part ~> part["value"]) key_tok["value"])
+  pat = parse_pattern p
+  push pairs ([key] ++ [pat])
+  dict_pattern_loop p pairs
+
+paren_pattern p ~>
+  pat = parse_pattern p
+  expect_sym p ")"
+  pat
+
+bad_pattern p t ~>
+  set_error p ("bad pattern: " ++ text t["value"])
+  make_node "pwild" nap_value nap_value nap_value nap_value p["line"]
+
+# ---------- program parser ----------
+make_prog_state lines ~>
+  d = {}
+  d["lines"] = lines
+  d["pos"] = 0
+  d["error"] = nap_value
+  d["pending"] = nap_value
+  d
+
+prog_error state msg line ~>
+  if is_nap state["error"] then assign_prog_error state msg line else nap_value
+
+assign_prog_error state msg line ~>
+  state["error"] = msg ++ " at line " ++ text line
+  nap_value
+
+unwrap state result line ~>
+  if is_tagged result "ok" then tagged_value result else unwrap_fail state result line
+
+unwrap_fail state result line ~>
+  prog_error state (tagged_value result) line
+  make_node "lit" nap_value nap_value nap_value nap_value line
+
+find_top toks sym ~> find_top_loop toks sym 0 0
+
+find_top_loop toks sym i depth ~>
+  if i >= len toks then 0 - 1 else find_top_char toks sym i depth toks[i]
+
+find_top_char toks sym i depth t ~>
+  if t["kind"] = "sym" and (t["value"] = "[" or t["value"] = "{{" or t["value"] = "(") then find_top_loop toks sym (i + 1) (depth + 1) else if t["kind"] = "sym" and (t["value"] = "]" or t["value"] = "}" or t["value"] = ")") then find_top_loop toks sym (i + 1) (depth - 1) else if t["kind"] = "sym" and t["value"] = sym and depth = 0 then i else find_top_loop toks sym (i + 1) depth
+
+parse_program src ~>
+  state = make_prog_state (logical_lines src)
+  items = []
+  program_loop state items
+  if is_nap state["error"] then make_tag "ok" items else make_tag "err" state["error"]
+
+program_loop state items ~>
+  if state["pos"] >= len state["lines"] then items else program_step state items
+
+program_step state items ~>
+  ln = state["lines"][state["pos"]]
+  if ln["indent"] = 0 then program_dispatch state items ln else program_indent_error state items ln
+
+program_indent_error state items ln ~>
+  prog_error state "unexpected indentation" ln["no"]
+  state["pos"] = state["pos"] + 1
+  program_loop state items
+
+program_dispatch state items ln ~>
+  toks = tokenize_line ln
+  first = toks[0]
+  if first["value"] = "preset" then preset_item state items ln toks else if first["value"] = "use" then use_item state items ln toks else if first["value"] = "test" then test_item state items ln toks else if is_annotation toks then annotation_item state items ln toks else if first["kind"] = "ident" and toks[1]["kind"] = "eof" then group_item state items ln first else def_or_const_item state items ln toks first
+
+tokenize_line ln ~> lex_all_at ln["text"] ln["no"]
+
+preset_item state items ln toks ~>
+  push items (make_node "preset" toks[1]["value"] toks[3]["value"] nap_value nap_value ln["no"])
+  state["pos"] = state["pos"] + 1
+  program_loop state items
+
+use_item state items ln toks ~>
+  path = join "" (map (part ~> part["value"]) toks[1]["value"])
+  push items (make_node "use" path nap_value nap_value nap_value ln["no"])
+  state["pos"] = state["pos"] + 1
+  program_loop state items
+
+test_item state items ln toks ~>
+  arrow = find_top toks "~>"
+  name = join "" (map (part ~> part["value"]) toks[1]["value"])
+  expr = unwrap state (parse_expr_toks (slice toks (arrow + 1) (len toks)) ln["no"]) ln["no"]
+  push items (make_node "test" name expr nap_value nap_value ln["no"])
+  state["pos"] = state["pos"] + 1
+  program_loop state items
+
+is_annotation toks ~>
+  len toks > 2 and toks[0]["kind"] = "ident" and toks[1]["kind"] = "sym" and toks[1]["value"] = ":"
+
+annotation_item state items ln toks ~>
+  arrow = find_top toks "~>"
+  arg_types = map (t ~> t["value"]) (filter (t ~> t["kind"] = "ident") (slice toks 2 arrow))
+  ret_types = map (t ~> t["value"]) (filter (t ~> t["kind"] = "ident") (slice toks (arrow + 1) (len toks)))
+  ann = [toks[0]["value"]] ++ [arg_types] ++ [if ret_types = [] then "any" else ret_types[0]]
+  state["pos"] = state["pos"] + 1
+  if state["pos"] < len state["lines"] and state["lines"][state["pos"]]["indent"] > 0 then annotated_group state items ln ann else pending_annotation state items ann
+
+pending_annotation state items ann ~>
+  state["pending"] = ann
+  program_loop state items
+
+annotated_group state items ln ann ~>
+  rules = parse_rules state
+  push items (make_node "def" ann[0] rules ann nap_value ln["no"])
+  program_loop state items
+
+group_item state items ln first ~>
+  state["pos"] = state["pos"] + 1
+  rules = parse_rules state
+  ann = take_pending state first["value"]
+  push items (make_node "def" first["value"] rules ann nap_value ln["no"])
+  program_loop state items
+
+take_pending state name ~>
+  ann = state["pending"]
+  state["pending"] = nap_value
+  if is_nap ann or not (ann[0] = name) then nap_value else ann
+
+parse_rules state ~>
+  rules = []
+  rules_loop state rules
+  rules
+
+rules_loop state rules ~>
+  if state["pos"] < len state["lines"] and state["lines"][state["pos"]]["indent"] > 0 then rules_more state rules else rules
+
+rules_more state rules ~>
+  ln = state["lines"][state["pos"]]
+  state["pos"] = state["pos"] + 1
+  push rules (parse_rule state ln)
+  rules_loop state rules
+
+parse_rule state ln ~>
+  toks = tokenize_line ln
+  arrow = find_top toks "~>"
+  left = slice toks 0 arrow
+  right = slice toks (arrow + 1) (len toks)
+  bar = find_top left "|"
+  guard = if bar >= 0 then unwrap state (parse_expr_toks (slice left (bar + 1) (len left)) ln["no"]) ln["no"] else nap_value
+  param_toks = if bar >= 0 then slice left 0 bar else left
+  params = parse_params_from state param_toks ln["no"]
+  body = rule_body state right ln
+  make_node "rule" params guard body nap_value ln["no"]
+
+parse_params_from state toks line ~>
+  p = make_parser (toks ++ [make_tok "eof" nap_value line 0 0]) line
+  params = parse_params p
+  if is_nap p["error"] then params else params_fail state p params line
+
+params_fail state p params line ~>
+  prog_error state p["error"] line
+  params
+
+rule_body state right ln ~>
+  if len right > 1 then unwrap state (parse_expr_toks right ln["no"]) ln["no"] else parse_block state ln["indent"]
+
+def_or_const_item state items ln toks first ~>
+  arrow = find_top toks "~>"
+  eq = find_top toks "="
+  if first["kind"] = "ident" and arrow > 0 and (eq < 0 or arrow < eq or toks[eq - 1]["end"] = toks[eq]["start"]) then oneline_def state items ln first else if eq > 0 and (arrow < 0 or eq < arrow) then const_item state items ln toks eq else toplevel_error state items ln
+
+toplevel_error state items ln ~>
+  prog_error state "top-level expressions are not allowed; put them in main" ln["no"]
+  state["pos"] = state["pos"] + 1
+  program_loop state items
+
+oneline_def state items ln first ~>
+  name = first["value"]
+  rest = strip_text (slice ln["text"] (len name) (len ln["text"]))
+  fake = make_line 0 rest ln["no"]
+  state["pos"] = state["pos"] + 1
+  rule = parse_rule state fake
+  ann = take_pending state name
+  push items (make_node "def" name [rule] ann nap_value ln["no"])
+  program_loop state items
+
+const_item state items ln toks eq ~>
+  left = slice toks 0 eq
+  p = make_parser (left ++ [make_tok "eof" nap_value ln["no"] 0 0]) ln["no"]
+  pattern = parse_pattern p
+  expr = unwrap state (parse_expr_toks (slice toks (eq + 1) (len toks)) ln["no"]) ln["no"]
+  push items (make_node "const" pattern expr nap_value nap_value ln["no"])
+  state["pos"] = state["pos"] + 1
+  program_loop state items
+
+parse_block state parent_indent ~>
+  stmts = []
+  block_loop state parent_indent stmts
+  make_node "block" stmts nap_value nap_value nap_value 0
+
+block_loop state parent_indent stmts ~>
+  if state["pos"] < len state["lines"] and state["lines"][state["pos"]]["indent"] > parent_indent then block_more state parent_indent stmts else stmts
+
+block_more state parent_indent stmts ~>
+  ln = state["lines"][state["pos"]]
+  state["pos"] = state["pos"] + 1
+  push stmts (parse_statement state ln)
+  block_loop state parent_indent stmts
+
+left_is_expr toks eq ~>
+  any (t ~> t["kind"] = "ident" and (t["value"] = "if" or t["value"] = "and" or t["value"] = "or" or t["value"] = "not" or t["value"] = "then" or t["value"] = "else") or t["kind"] = "sym" and (t["value"] = "<" or t["value"] = ">" or t["value"] = "<=" or t["value"] = ">=")) (slice toks 0 eq)
+
+parse_statement state ln ~>
+  toks = tokenize_line ln
+  eq = find_top toks "="
+  arrow = find_top toks "~>"
+  if eq > 0 and (arrow < 0 or eq < arrow) and not left_is_expr toks eq then binding_or_mutate state ln toks eq else make_node "expr" (unwrap state (parse_expr_toks toks ln["no"]) ln["no"]) nap_value nap_value nap_value ln["no"]
+
+binding_or_mutate state ln toks eq ~>
+  left = slice toks 0 eq
+  right = slice toks (eq + 1) (len toks)
+  if left[0]["kind"] = "sym" and (left[0]["value"] = "[" or left[0]["value"] = "{{") then bind_statement state ln toks left right else if left[len left - 1]["value"] = "]" and not any (t ~> t["kind"] = "ident" and (t["value"] = "and" or t["value"] = "or")) right then mutate_statement state ln left right else bind_statement state ln toks left right
+
+mutate_statement state ln left right ~>
+  obj = unwrap state (parse_expr_toks left ln["no"]) ln["no"]
+  if obj["kind"] = "index" then make_node "mutate" obj["a"] obj["b"] (unwrap state (parse_expr_toks right ln["no"]) ln["no"]) nap_value ln["no"] else bind_fallback state ln left right
+
+bind_statement state ln toks left right ~>
+  p = make_parser (left ++ [make_tok "eof" nap_value ln["no"] 0 0]) ln["no"]
+  pattern = parse_pattern p
+  if is_nap p["error"] and (peek_tok p)["kind"] = "eof" then make_node "bind" pattern (unwrap state (parse_expr_toks right ln["no"]) ln["no"]) nap_value nap_value ln["no"] else make_node "expr" (unwrap state (parse_expr_toks toks ln["no"]) ln["no"]) nap_value nap_value nap_value ln["no"]
+
+bind_fallback state ln left right ~>
+  make_node "expr" (unwrap state (parse_expr_toks (left ++ [make_tok "sym" "=" ln["no"] 0 0] ++ right) ln["no"]) ln["no"]) nap_value nap_value nap_value ln["no"]
+
+# ---------- evaluator ----------
+make_module name path ~>
+  d = {}
+  d["name"] = name
+  d["path"] = path
+  d["globals"] = {}
+  d["namespaces"] = {}
+  d["presets"] = {}
+  d["tests"] = []
+  d
+
+make_function name rules module ann env ~>
+  d = {}
+  d["__kalang"] = "function"
+  d["name"] = name
+  d["rules"] = rules
+  d["module"] = module
+  d["annotation"] = ann
+  d["env"] = env
+  d["arity"] = len rules[0]["a"]
+  d["param_names"] = map (param ~> if param[0]["kind"] = "pvar" then param[0]["a"] else nap_value) rules[0]["a"]
+  d["defaults"] = collect_defaults rules[0]["a"] 0 {}
+  simple = len rules = 1 and is_nap rules[0]["b"] and all (param ~> param[0]["kind"] = "pvar" or param[0]["kind"] = "pwild") rules[0]["a"] and unique_names d["param_names"] 0 {}
+  d["simple"] = simple
+  d
+
+collect_defaults params i acc ~>
+  if i >= len params then acc else collect_default params i acc
+
+collect_default params i acc ~>
+  if is_nap params[i][1] then collect_defaults params (i + 1) acc else store_default params i acc
+
+store_default params i acc ~>
+  acc[text i] = params[i][1]
+  collect_defaults params (i + 1) acc
+
+make_builtin name ~>
+  d = {}
+  d["__kalang"] = "builtin"
+  d["name"] = name
+  d
+
+builtin_names = ["kana" "ask" "read" "write" "env" "now" "rand" "sleep" "chars" "bytes" "contains" "split" "trim" "join" "len" "num" "text" "kind" "keys" "has" "push" "slice" "sort" "sort_by" "ok" "err"]
+
+builtin_set = {"kana" true "ask" true "read" true "write" true "env" true "now" true "rand" true "sleep" true "chars" true "bytes" true "contains" true "split" true "trim" true "join" true "len" true "num" true "text" true "kind" true "keys" true "has" true "push" true "slice" true "sort" true "sort_by" true "ok" true "err" true}
+
+lookup_name env module name line ~>
+  found = lookup_scopes env name 0
+  if is_tagged found "ok" then found else if has module["globals"] name then make_tag "ok" module["globals"][name] else if has builtin_set name then make_tag "ok" (make_builtin name) else make_tag "err" ("unbound name: " ++ name ++ " at line " ++ text line)
+
+lookup_scopes env name i ~>
+  if i >= len env then make_tag "err" nap_value else if has env[i] name then make_tag "ok" env[i][name] else lookup_scopes env name (i + 1)
+
+eval_node node env module tail ~>
+  k = node["kind"]
+  if k = "call" then eval_call node env module tail else if k = "var" then lookup_name env module node["a"] node["line"] else if k = "bin" then eval_binary_node node env module else if k = "lit" then make_tag "ok" node["a"] else if k = "index" then eval_index node env module else if k = "if" then eval_if node env module tail else if k = "block" then eval_block node env module tail else if k = "pipe" then eval_pipe node env module tail else if k = "propagate" then eval_propagate node env module else if k = "un" then eval_unary node env module else if k = "list" then eval_list node env module else if k = "dict" then eval_dict node env module else if k = "interp" then eval_interp node env module else if k = "range" then eval_range node env module else if k = "lambda" then eval_lambda node env module else if k = "member" then eval_member node env module else make_tag "err" ("internal: unknown node " ++ k)
+
+eval_interp node env module ~>
+  parts = map (part ~> interp_part part env module) node["a"]
+  if any (part ~> is_tagged part "err") parts then first_err parts else make_tag "ok" (join "" (map (part ~> tagged_value part) parts))
+
+interp_part part env module ~>
+  if part["kind"] = "text" then make_tag "ok" part["value"] else interp_expr_part part env module
+
+interp_expr_part part env module ~>
+  value = eval_node part["value"] env module false?
+  make_tag "ok" (show_value value)
+
+first_err parts ~> filter (part ~> is_tagged part "err") parts[0]
+
+eval_args nodes env module ~> eval_args_loop nodes env module 0 []
+
+eval_args_loop nodes env module i acc ~>
+  if i >= len nodes then make_tag "ok" acc else eval_arg_more nodes env module i acc
+
+eval_arg_more nodes env module i acc ~>
+  value = eval_node nodes[i] env module false?
+  push acc value
+  eval_args_loop nodes env module (i + 1) acc
+
+eval_list node env module ~> eval_args node["a"] env module
+
+eval_dict node env module ~>
+  d = {}
+  eval_dict_loop node["a"] env module 0 d
+
+eval_dict_loop pairs env module i d ~>
+  if i >= len pairs then make_tag "ok" d else eval_dict_more pairs env module i d
+
+eval_dict_more pairs env module i d ~>
+  key = eval_node pairs[i][0] env module false?
+  value = eval_node pairs[i][1] env module false?
+  if kind_of key = "string" then store_dict pairs env module i d key value else make_tag "err" "dict keys must be strings"
+
+store_dict pairs env module i d key value ~>
+  d[key] = value
+  eval_dict_loop pairs env module (i + 1) d
+
+eval_range node env module ~>
+  lo = eval_node node["a"] env module false?
+  hi = eval_node node["b"] env module false?
+  if kind_of lo = "int" and kind_of hi = "int" then make_tag "ok" (build_range lo hi []) else make_tag "err" "range needs integers"
+
+build_range lo hi acc ~>
+  if lo = hi then push_and_return acc hi else build_range_step lo hi acc
+
+push_and_return acc value ~>
+  push acc value
+  acc
+
+build_range_step lo hi acc ~>
+  push acc lo
+  build_range (if lo < hi then lo + 1 else lo - 1) hi acc
+
+eval_lambda node env module ~>
+  rule = make_node "rule" node["a"] nap_value node["b"] nap_value node["line"]
+  make_tag "ok" (make_function "<lambda>" [rule] module nap_value env)
+
+eval_if node env module tail ~>
+  cond = eval_node node["a"] env module false?
+  if cond = true then eval_node node["b"] env module tail else if cond = false then eval_node node["c"] env module tail else make_tag "err" ("if condition must be true or false at line " ++ text node["line"])
+
+eval_block node env module tail ~>
+  local = {}
+  eval_statements node["a"] ([local] ++ env) module tail 0 nap_value
+
+eval_statements stmts env module tail i result ~>
+  if i >= len stmts then make_tag "ok" result else eval_statement stmts env module tail i
+
+eval_statement stmts env module tail i ~>
+  stmt = stmts[i]
+  last = i = len stmts - 1
+  if stmt["kind"] = "bind" then eval_bind stmts env module tail i stmt else if stmt["kind"] = "mutate" then eval_mutate stmts env module tail i stmt else eval_expr_stmt stmts env module tail i stmt last
+
+eval_bind stmts env module tail i stmt ~>
+  value = eval_node stmt["b"] env module false?
+  bindings = {}
+  if match_pattern stmt["a"] value bindings then bind_locals stmts env module tail i bindings else make_tag "err" ("pattern does not match " ++ show_quoted value ++ " at line " ++ text stmt["line"])
+
+bind_locals stmts env module tail i bindings ~>
+  names = keys bindings
+  if any (name ~> has env[0] name) names then make_tag "err" "cannot rebind a name" else store_locals stmts env module tail i bindings names 0
+
+store_locals stmts env module tail i bindings names j ~>
+  if j >= len names then eval_statements stmts env module tail (i + 1) nap_value else store_local stmts env module tail i bindings names j
+
+store_local stmts env module tail i bindings names j ~>
+  env[0][names[j]] = bindings[names[j]]
+  store_locals stmts env module tail i bindings names (j + 1)
+
+eval_mutate stmts env module tail i stmt ~>
+  obj = eval_node stmt["a"] env module false?
+  key = eval_node stmt["b"] env module false?
+  value = eval_node stmt["c"] env module false?
+  if kind obj = "dict" and kind_of key = "string" then mutate_dict stmts env module tail i obj key value else if kind_of obj = "list" and kind_of key = "int" and key >= 0 - len obj and key < len obj then mutate_list stmts env module tail i obj key value else make_tag "err" ("cannot assign into " ++ kind_of obj ++ " at line " ++ text stmt["line"])
+
+mutate_dict stmts env module tail i obj key value ~>
+  obj[key] = value
+  eval_statements stmts env module tail (i + 1) nap_value
+
+mutate_list stmts env module tail i obj key value ~>
+  obj[key] = value
+  eval_statements stmts env module tail (i + 1) nap_value
+
+eval_expr_stmt stmts env module tail i stmt last ~>
+  value = eval_node stmt["a"] env module (tail and last)?
+  eval_statements stmts env module tail (i + 1) value
+
+eval_call node env module tail ~>
+  func = eval_node node["a"] env module false?
+  args = eval_args node["b"] env module?
+  kwargs = eval_kwargs node["c"] env module?
+  call_value func args kwargs env module node["line"] tail
+
+eval_kwargs kwarg_nodes env module ~>
+  d = {}
+  eval_kwargs_loop (keys kwarg_nodes) kwarg_nodes env module 0 d
+
+eval_kwargs_loop names kwarg_nodes env module i d ~>
+  if i >= len names then make_tag "ok" d else eval_kwarg_more names kwarg_nodes env module i d
+
+eval_kwarg_more names kwarg_nodes env module i d ~>
+  d[names[i]] = eval_node kwarg_nodes[names[i]] env module false?
+  eval_kwargs_loop names kwarg_nodes env module (i + 1) d
+
+call_value func args kwargs env module line tail ~>
+  if kind_of func = "function" and tail then make_tag "ok" (make_tailcall func args kwargs env module line) else if kind_of func = "function" or kind_of func = "builtin" then apply_function func args kwargs env module line else make_tag "err" (show_value func ++ " is not a function at line " ++ text line)
+
+make_tailcall func args kwargs env module line ~>
+  d = {}
+  d["__kalang"] = "tailcall"
+  d["func"] = func
+  d["args"] = args
+  d["kwargs"] = kwargs
+  d["env"] = env
+  d["module"] = module
+  d["line"] = line
+  d
+
+eval_pipe node env module tail ~>
+  value = eval_node node["a"] env module false?
+  if node["b"]["kind"] = "call" then eval_pipe_call node env module tail value else eval_pipe_func node env module tail value
+
+eval_pipe_func node env module tail value ~>
+  func = eval_node node["b"] env module false?
+  call_value func [value] {} env module node["line"] tail
+
+eval_pipe_call node env module tail value ~>
+  call = node["b"]
+  func = eval_node call["a"] env module false?
+  args = eval_args call["b"] env module?
+  kwargs = eval_kwargs call["c"] env module?
+  push args value
+  call_value func args kwargs env module node["line"] tail
+
+eval_propagate node env module ~>
+  value = eval_node node["a"] env module false?
+  if is_tagged value "ok" then make_tag "ok" (tagged_value value) else if is_tagged value "err" then make_tag "err" (make_propagate (tagged_value value)) else make_tag "err" ("? needs an ok/err value at line " ++ text node["line"])
+
+make_propagate value ~>
+  d = {}
+  d["__kalang"] = "propagate"
+  d["value"] = value
+  d
+
+eval_member node env module ~>
+  ns = node["a"]
+  member = node["b"]
+  if not has module["namespaces"] ns then make_tag "err" ("unbound name: " ++ ns ++ " at line " ++ text node["line"]) else member_value module ns member node["line"]
+
+member_value module ns member line ~>
+  sub = module["namespaces"][ns]
+  if starts_at member 0 "_" then make_tag "err" (ns ++ "." ++ member ++ " is private") else if has sub["globals"] member then make_tag "ok" sub["globals"][member] else make_tag "err" ("unbound name: " ++ ns ++ "." ++ member ++ " at line " ++ text line)
+
+eval_index node env module ~>
+  obj = eval_node node["a"] env module false?
+  key = eval_node node["b"] env module false?
+  if kind obj = "dict" then index_dict obj key node["line"] else if kind_of obj = "list" or kind_of obj = "string" then index_seq obj key module node["line"] else make_tag "err" ("cannot index " ++ kind_of obj ++ " at line " ++ text node["line"])
+
+index_dict obj key line ~>
+  if has obj key then make_tag "ok" obj[key] else make_tag "err" ("no such key: " ++ show_quoted key ++ " at line " ++ text line)
+
+index_seq obj key module line ~>
+  if not (kind_of key = "int") then make_tag "err" "index must be an integer" else if kind_of obj = "string" and has module["presets"] "string_index" and module["presets"]["string_index"] = "byte" then index_bytes obj key line else index_plain obj key line
+
+index_plain obj key line ~>
+  if key >= 0 - len obj and key < len obj then make_tag "ok" obj[key] else make_tag "err" ("index out of range: " ++ text key ++ " at line " ++ text line)
+
+index_bytes obj key line ~>
+  data = bytes obj
+  if key >= 0 - len data and key < len data then make_tag "ok" data[key] else make_tag "err" ("index out of range: " ++ text key ++ " at line " ++ text line)
+
+eval_unary node env module ~>
+  value = eval_node node["b"] env module false?
+  if node["a"] = "not" then unary_not value node["line"] else unary_neg value node["line"]
+
+unary_not value line ~>
+  if value = true then make_tag "ok" false else if value = false then make_tag "ok" true else make_tag "err" ("not needs true or false at line " ++ text line)
+
+unary_neg value line ~>
+  if kind_of value = "int" or kind_of value = "float" then make_tag "ok" (0 - value) else make_tag "err" ("- needs a number at line " ++ text line)
+
+eval_binary_node node env module ~>
+  op = node["a"]
+  if op = "and" then eval_and node env module else if op = "or" then eval_or node env module else eval_binary_values node env module op
+
+eval_and node env module ~>
+  left = eval_node node["b"] env module false?
+  if left = false then make_tag "ok" false else if left = true then eval_bool_right node env module else make_tag "err" "and needs true or false"
+
+eval_or node env module ~>
+  left = eval_node node["b"] env module false?
+  if left = true then make_tag "ok" true else if left = false then eval_bool_right node env module else make_tag "err" "or needs true or false"
+
+eval_bool_right node env module ~>
+  right = eval_node node["c"] env module false?
+  if right = true or right = false then make_tag "ok" right else make_tag "err" "logic needs true or false"
+
+eval_binary_values node env module op ~>
+  left = eval_node node["b"] env module false?
+  right = eval_node node["c"] env module false?
+  binary_op op left right node["line"]
+
+binary_op op left right line ~>
+  if op = "=" then make_tag "ok" (strict_eq left right) else if op = "++" then concat_op left right line else if op = "<" or op = ">" or op = "<=" or op = ">=" then compare_op op left right line else arith_op op left right line
+
+concat_op left right line ~>
+  if kind_of left = "string" and kind_of right = "string" then make_tag "ok" (left ++ right) else if kind_of left = "list" and kind_of right = "list" then make_tag "ok" (left ++ right) else make_tag "err" ("++ needs two strings or two lists at line " ++ text line)
+
+compare_op op left right line ~>
+  if kind_of left = kind_of right and (kind_of left = "int" or kind_of left = "float" or kind_of left = "string") then make_tag "ok" (apply_compare op left right) else make_tag "err" ("cannot compare " ++ kind_of left ++ " and " ++ kind_of right ++ " at line " ++ text line)
+
+apply_compare op left right ~>
+  if op = "<" then left < right else if op = ">" then left > right else if op = "<=" then left <= right else left >= right
+
+arith_op op left right line ~>
+  if (kind_of left = "int" or kind_of left = "float") and (kind_of right = "int" or kind_of right = "float") then arith_checked op left right line else make_tag "err" (op ++ " needs numbers at line " ++ text line)
+
+arith_checked op left right line ~>
+  if (op = "/" or op = "//" or op = "%") and right = 0 then make_tag "err" ("division by zero at line " ++ text line) else make_tag "ok" (apply_arith op left right)
+
+apply_arith op left right ~>
+  if op = "+" then left + right else if op = "-" then left - right else if op = "*" then left * right else if op = "/" then left / right else if op = "//" then left // right else left % right
+
+# ---------- pattern matching ----------
+match_pattern pat value bindings ~>
+  k = pat["kind"]
+  if k = "pwild" then true else if k = "pvar" then match_var pat value bindings else if k = "plit" then strict_eq pat["a"] value else if k = "prange" then match_range pat value else if k = "plist" then match_list pat value bindings else if k = "pcons" then match_cons pat value bindings else if k = "pdict" then match_dict pat value bindings else if k = "pstrhead" then match_strhead pat value bindings else if k = "ptag" then match_tag pat value bindings else false
+
+match_var pat value bindings ~>
+  if has bindings pat["a"] then strict_eq bindings[pat["a"]] value else bind_var pat value bindings
+
+bind_var pat value bindings ~>
+  bindings[pat["a"]] = value
+  true
+
+match_range pat value ~>
+  (kind_of value = "int" or kind_of value = "float") and value >= pat["a"] and value <= pat["b"]
+
+match_list pat value bindings ~>
+  kind_of value = "list" and len value = len pat["a"] and match_list_loop pat["a"] value bindings 0
+
+match_list_loop pats value bindings i ~>
+  if i >= len pats then true else match_pattern pats[i] value[i] bindings and match_list_loop pats value bindings (i + 1)
+
+match_cons pat value bindings ~>
+  kind_of value = "list" and len value > 0 and match_pattern pat["a"] value[0] bindings and match_pattern pat["b"] (slice value 1 (len value)) bindings
+
+match_dict pat value bindings ~>
+  kind_of value = "dict" and match_dict_loop pat["a"] value bindings 0
+
+match_dict_loop pairs value bindings i ~>
+  if i >= len pairs then true else has value pairs[i][0] and match_pattern pairs[i][1] value[pairs[i][0]] bindings and match_dict_loop pairs value bindings (i + 1)
+
+match_strhead pat value bindings ~>
+  prefix = pat["a"]["a"]
+  kind_of value = "string" and slice value 0 (len prefix) = prefix and match_pattern pat["b"] (slice value (len prefix) (len value)) bindings
+
+match_tag pat value bindings ~>
+  is_tagged value pat["a"] and match_pattern pat["b"] (tagged_value value) bindings
+
+# ---------- applying functions ----------
+apply_function func args kwargs env module line ~>
+  if kind_of func = "builtin" then apply_builtin func["name"] args kwargs env module line else apply_user func args kwargs env module line
+
+unique_names names i seen ~>
+  if i >= len names then true else if is_nap names[i] or names[i] = "_" then unique_names names (i + 1) seen else if has seen names[i] then false else mark_name names i seen
+
+mark_name names i seen ~>
+  seen[names[i]] = true
+  unique_names names (i + 1) seen
+
+apply_simple func args line ~>
+  bindings = {}
+  bind_simple func["param_names"] args bindings 0
+  finish_apply func (eval_node func["rules"][0]["c"] ([bindings] ++ func["env"]) func["module"] true) line
+
+bind_simple names args bindings i ~>
+  if i >= len names then nap_value else bind_simple_one names args bindings i
+
+bind_simple_one names args bindings i ~>
+  if is_nap names[i] or names[i] = "_" then bind_simple names args bindings (i + 1) else store_simple names args bindings i
+
+store_simple names args bindings i ~>
+  bindings[names[i]] = args[i]
+  bind_simple names args bindings (i + 1)
+
+apply_user func args kwargs env module line ~>
+  filled = fill_args func args kwargs env module line?
+  if is_nap func["annotation"] then nap_value else check_annotation_args func filled line?
+  if func["simple"] then apply_simple func filled line else finish_apply func (try_rules func filled 0 line) line
+
+finish_apply func result line ~>
+  if is_tagged result "err" and kind_of (tagged_value result) = "propagate" then make_tag "ok" (make_tag "err" (tagged_value result)["value"]) else if is_tagged result "err" then result else finish_apply_ok func (tagged_value result) line
+
+finish_apply_ok func result line ~>
+  if kind_of result = "tailcall" then apply_user result["func"] result["args"] result["kwargs"] result["env"] result["module"] result["line"] else check_annotation_ret func result line
+
+check_annotation_args func args line ~>
+  ann = func["annotation"]
+  if is_nap ann then make_tag "ok" nap_value else check_arg_types ann[1] args 0 func["name"] line
+
+check_arg_types types args i name line ~>
+  if i >= len types then make_tag "ok" nap_value else if kind_of args[i] = types[i] or types[i] = "any" then check_arg_types types args (i + 1) name line else make_tag "err" ("type mismatch for " ++ name ++ ": expected " ++ types[i] ++ ", got " ++ kind_of args[i] ++ " at line " ++ text line)
+
+check_annotation_ret func result line ~>
+  ann = func["annotation"]
+  if is_nap ann or ann[2] = "any" or kind_of result = ann[2] then make_tag "ok" result else make_tag "err" ("type mismatch for " ++ func["name"] ++ ": expected " ++ ann[2] ++ ", got " ++ kind_of result ++ " at line " ++ text line)
+
+fill_args func args kwargs env module line ~>
+  arity = func["arity"]
+  if len args = arity and keys kwargs = [] then make_tag "ok" args else if len args > arity then make_tag "err" (func["name"] ++ " takes " ++ text arity ++ " arguments, got " ++ text len args ++ " at line " ++ text line) else fill_slots func args kwargs env module line (make_slots arity) (make_filled arity)
+
+make_slots arity ~>
+  acc = []
+  fill_list acc arity nap_value
+  acc
+
+make_filled arity ~>
+  acc = []
+  fill_list acc arity false
+  acc
+
+fill_list acc n value ~>
+  if len acc >= n then acc else push_fill acc n value
+
+push_fill acc n value ~>
+  push acc value
+  fill_list acc n value
+
+fill_slots func args kwargs env module line slots filled ~>
+  place_positional args slots filled 0
+  place_kwargs func kwargs slots filled line?
+  fill_defaults func slots filled env module line 0?
+  if all (f ~> f) filled then make_tag "ok" slots else missing_arg func filled 0 line
+
+place_positional args slots filled i ~>
+  if i >= len args then nap_value else place_one args slots filled i
+
+place_one args slots filled i ~>
+  slots[i] = args[i]
+  filled[i] = true
+  place_positional args slots filled (i + 1)
+
+place_kwargs func kwargs slots filled line ~>
+  place_kwargs_loop func (keys kwargs) kwargs slots filled line 0
+
+place_kwargs_loop func names kwargs slots filled line i ~>
+  if i >= len names then make_tag "ok" nap_value else place_kwarg func names kwargs slots filled line i
+
+place_kwarg func names kwargs slots filled line i ~>
+  idx = index_of func["param_names"] names[i] 0
+  if idx < 0 then make_tag "err" (func["name"] ++ " has no parameter named " ++ names[i]) else if filled[idx] then make_tag "err" (func["name"] ++ " got " ++ names[i] ++ " twice") else store_kwarg func names kwargs slots filled line i idx
+
+store_kwarg func names kwargs slots filled line i idx ~>
+  slots[idx] = kwargs[names[i]]
+  filled[idx] = true
+  place_kwargs_loop func names kwargs slots filled line (i + 1)
+
+index_of xs value i ~>
+  if i >= len xs then 0 - 1 else if xs[i] = value then i else index_of xs value (i + 1)
+
+fill_defaults func slots filled env module line i ~>
+  if i >= func["arity"] then make_tag "ok" nap_value else fill_default func slots filled env module line i
+
+fill_default func slots filled env module line i ~>
+  if filled[i] or not has func["defaults"] (text i) then fill_defaults func slots filled env module line (i + 1) else store_default_value func slots filled env module line i
+
+store_default_value func slots filled env module line i ~>
+  slots[i] = eval_node func["defaults"][text i] env module false?
+  filled[i] = true
+  fill_defaults func slots filled env module line (i + 1)
+
+missing_arg func filled i line ~>
+  if filled[i] then missing_arg func filled (i + 1) line else make_tag "err" ("missing argument: " ++ text func["param_names"][i] ++ " at line " ++ text line)
+
+try_rules func args i line ~>
+  if i >= len func["rules"] then make_tag "err" ("no matching rule for " ++ func["name"] ++ "(" ++ join " " (map show_quoted args) ++ ") at line " ++ text line) else try_rule func args i line
+
+try_rule func args i line ~>
+  rule = func["rules"][i]
+  bindings = {}
+  if match_params rule["a"] args bindings 0 then try_guard func args i line rule bindings else try_rules func args (i + 1) line
+
+match_params params args bindings i ~>
+  if i >= len params then true else match_pattern params[i][0] args[i] bindings and match_params params args bindings (i + 1)
+
+try_guard func args i line rule bindings ~>
+  local_env = [bindings] ++ func["env"]
+  if is_nap rule["b"] then eval_node rule["c"] local_env func["module"] true else guard_then func args i line rule local_env
+
+guard_then func args i line rule local_env ~>
+  g = eval_node rule["b"] local_env func["module"] false?
+  if g = true then eval_node rule["c"] local_env func["module"] true else if g = false then try_rules func args (i + 1) line else make_tag "err" ("guard must be true or false at line " ++ text rule["line"])
+
+# ---------- built-ins ----------
+builtin_params = {"kana" ["value"] "ask" ["prompt"] "read" ["path"] "write" ["path" "text"] "env" ["name"] "now" [] "rand" ["n"] "sleep" ["duration"] "chars" ["s"] "bytes" ["s"] "contains" ["s" "sub"] "split" ["s" "sep"] "trim" ["s"] "join" ["sep" "xs"] "len" ["x"] "num" ["s"] "text" ["x"] "kind" ["x"] "keys" ["d"] "has" ["d" "key"] "push" ["xs" "x"] "slice" ["x" "start" "end"] "sort" ["xs"] "sort_by" ["f" "xs"] "ok" ["value"] "err" ["value"]}
+
+apply_builtin name args kwargs env module line ~>
+  params = builtin_params[name]
+  fake = {}
+  fake["name"] = name
+  fake["arity"] = len params
+  fake["param_names"] = params
+  fake["defaults"] = {}
+  filled = fill_args fake args kwargs env module line?
+  dispatch_builtin name filled env module line
+
+dispatch_builtin name args env module line ~>
+  if name = "kana" then builtin_kana args else if name = "ask" then make_tag "ok" (ask args[0]) else if name = "read" then wrap_tagged (read args[0]) else if name = "write" then wrap_tagged (write args[0] args[1]) else if name = "env" then wrap_tagged (env args[0]) else if name = "now" then make_tag "ok" (now) else if name = "rand" then make_tag "ok" (rand args[0]) else if name = "sleep" then builtin_sleep args else if name = "chars" then make_tag "ok" (chars args[0]) else if name = "bytes" then make_tag "ok" (bytes args[0]) else if name = "contains" then make_tag "ok" (contains args[0] args[1]) else if name = "split" then make_tag "ok" (split args[0] args[1]) else if name = "trim" then make_tag "ok" (trim args[0]) else if name = "join" then make_tag "ok" (join args[0] args[1]) else if name = "len" then builtin_len args module else if name = "num" then wrap_tagged (num args[0]) else if name = "text" then make_tag "ok" (show_value args[0]) else if name = "kind" then make_tag "ok" (kind_of args[0]) else if name = "keys" then make_tag "ok" (keys args[0]) else if name = "has" then make_tag "ok" (has args[0] args[1]) else if name = "push" then builtin_push args else if name = "slice" then make_tag "ok" (slice args[0] args[1] args[2]) else if name = "sort" then builtin_sort args line else if name = "sort_by" then builtin_sort_by args env module line else if name = "ok" then make_tag "ok" (make_tag "ok" args[0]) else if name = "err" then make_tag "ok" (make_tag "err" args[0]) else make_tag "err" ("unknown built-in " ++ name)
+
+wrap_tagged result ~> make_tag "ok" result
+
+builtin_kana args ~>
+  show_value args[0] ~> kana
+  make_tag "ok" nap_value
+
+builtin_sleep args ~>
+  if is_tagged args[0] "duration" then sleep args[0]["seconds"] else sleep args[0]
+  make_tag "ok" nap_value
+
+builtin_len args module ~>
+  if kind_of args[0] = "string" and has module["presets"] "string_index" and module["presets"]["string_index"] = "byte" then make_tag "ok" (len (bytes args[0])) else make_tag "ok" (len args[0])
+
+builtin_push args ~>
+  push args[0] args[1]
+  make_tag "ok" nap_value
+
+compare_values a b ~>
+  if strict_eq a b then 0 else if kind_of a = "bool" then compare_bools a b else if a < b then 0 - 1 else 1
+
+compare_bools a b ~> if a = false then 0 - 1 else 1
+
+insert_sorted xs value ~>
+  if xs = [] then [value] else if compare_values value xs[0] <= 0 then [value] ++ xs else [xs[0]] ++ insert_sorted (slice xs 1 (len xs)) value
+
+builtin_sort args line ~>
+  xs = args[0]
+  if kind_of xs = "list" then make_tag "ok" (fold insert_sorted [] xs) else make_tag "err" "sort needs a list"
+
+builtin_sort_by args env module line ~>
+  pairs = sort_pairs args[0] args[1] env module line 0 []?
+  sorted = fold insert_pair [] pairs
+  make_tag "ok" (map (pair ~> pair[1]) sorted)
+
+sort_pairs f xs env module line i acc ~>
+  if i >= len xs then make_tag "ok" acc else sort_pair_more f xs env module line i acc
+
+sort_pair_more f xs env module line i acc ~>
+  key = apply_function f [xs[i]] {} env module line?
+  push acc ([key] ++ [xs[i]])
+  sort_pairs f xs env module line (i + 1) acc
+
+insert_pair acc pair ~>
+  if acc = [] then [pair] else if compare_values pair[0] acc[0][0] <= 0 then [pair] ++ acc else [acc[0]] ++ insert_pair (slice acc 1 (len acc)) pair
+
+# ---------- loading modules ----------
+stdlib_source = """
+map
+  f [] ~> []
+  f x:xs ~> [f x] ++ map f xs
+
+filter
+  f [] ~> []
+  f x:xs ~> if f x then [x] ++ filter f xs else filter f xs
+
+fold
+  f acc [] ~> acc
+  f acc x:xs ~> fold f (f acc x) xs
+
+sum
+  [] ~> 0
+  x:xs ~> x + sum xs
+
+product
+  [] ~> 1
+  x:xs ~> x * product xs
+
+_reverse_acc
+  acc [] ~> acc
+  acc x:xs ~> _reverse_acc ([x] ++ acc) xs
+
+reverse xs ~> _reverse_acc [] xs
+
+any
+  f [] ~> false
+  f x:xs ~> f x or any f xs
+
+all
+  f [] ~> true
+  f x:xs ~> f x and all f xs
+"""
+
+make_interp _ ~>
+  d = {}
+  d["cache"] = {}
+  d["loading"] = []
+  d["stdlib"] = nap_value
+  d
+
+stdlib_globals state ~>
+  if is_nap state["stdlib"] then load_stdlib state else make_tag "ok" state["stdlib"]
+
+load_stdlib state ~>
+  module = make_module "_stdlib" ""
+  items = parse_program stdlib_source?
+  process_items state module items false?
+  state["stdlib"] = module["globals"]
+  make_tag "ok" module["globals"]
+
+dirname path ~>
+  idx = last_slash path (len path - 1)
+  if idx < 0 then "." else if idx = 0 then "/" else slice path 0 idx
+
+last_slash path i ~>
+  if i < 0 then 0 - 1 else if path[i] = "/" then i else last_slash path (i - 1)
+
+basename_noext path ~>
+  base = slice path (last_slash path (len path - 1) + 1) (len path)
+  dot = last_dot base (len base - 1)
+  if dot > 0 then slice base 0 dot else base
+
+last_dot s i ~>
+  if i < 0 then 0 - 1 else if s[i] = "." then i else last_dot s (i - 1)
+
+join_path dir file ~>
+  if starts_at file 0 "/" then file else dir ++ "/" ++ file
+
+load_file state path ~>
+  if has state["cache"] path then make_tag "ok" state["cache"][path] else load_file_fresh state path
+
+load_file_fresh state path ~>
+  content = read path
+  if is_tagged content "err" then make_tag "err" ("no such file: " ++ path) else load_source state path (tagged_value content)
+
+load_source state path src ~>
+  module = make_module (basename_noext path) path
+  state["cache"][path] = module
+  items = parse_program src?
+  process_items state module items true?
+  make_tag "ok" module
+
+process_items state module items include_stdlib ~>
+  if include_stdlib then copy_stdlib state module? else nap_value
+  process_presets_uses state module items 0?
+  process_defs module items 0?
+  process_consts_tests module items 0
+
+copy_stdlib state module ~>
+  globals = stdlib_globals state?
+  copy_globals globals module (keys globals) 0
+
+copy_globals globals module names i ~>
+  if i >= len names then make_tag "ok" nap_value else copy_global globals module names i
+
+copy_global globals module names i ~>
+  if has module["globals"] names[i] then copy_globals globals module names (i + 1) else store_global globals module names i
+
+store_global globals module names i ~>
+  module["globals"][names[i]] = globals[names[i]]
+  copy_globals globals module names (i + 1)
+
+process_presets_uses state module items i ~>
+  if i >= len items then make_tag "ok" nap_value else process_preset_use state module items i
+
+process_preset_use state module items i ~>
+  item = items[i]
+  if item["kind"] = "preset" then store_preset state module items i item else if item["kind"] = "use" then load_use state module items i item else process_presets_uses state module items (i + 1)
+
+store_preset state module items i item ~>
+  module["presets"][item["a"]] = item["b"]
+  process_presets_uses state module items (i + 1)
+
+load_use state module items i item ~>
+  sub = load_file state (join_path (dirname module["path"]) item["a"])?
+  module["namespaces"][sub["name"]] = sub
+  process_presets_uses state module items (i + 1)
+
+process_defs module items i ~>
+  if i >= len items then make_tag "ok" nap_value else process_def module items i
+
+process_def module items i ~>
+  item = items[i]
+  if item["kind"] = "def" then register_def module items i item else process_defs module items (i + 1)
+
+register_def module items i item ~>
+  rules = item["b"]
+  if all (rule ~> len rule["a"] = len rules[0]["a"]) rules then store_def module items i item else make_tag "err" (item["a"] ++ " has rules with different numbers of parameters")
+
+store_def module items i item ~>
+  module["globals"][item["a"]] = make_function item["a"] item["b"] module item["c"] []
+  process_defs module items (i + 1)
+
+process_consts_tests module items i ~>
+  if i >= len items then make_tag "ok" nap_value else process_const_test module items i
+
+process_const_test module items i ~>
+  item = items[i]
+  if item["kind"] = "const" then eval_const module items i item else if item["kind"] = "test" then collect_test module items i item else process_consts_tests module items (i + 1)
+
+eval_const module items i item ~>
+  value = eval_node item["b"] [] module false?
+  bindings = {}
+  if match_pattern item["a"] value bindings then store_consts module items i bindings else make_tag "err" ("pattern does not match " ++ show_quoted value)
+
+store_consts module items i bindings ~>
+  copy_bindings module bindings (keys bindings) 0
+  process_consts_tests module items (i + 1)
+
+copy_bindings module bindings names j ~>
+  if j >= len names then nap_value else copy_binding module bindings names j
+
+copy_binding module bindings names j ~>
+  module["globals"][names[j]] = bindings[names[j]]
+  copy_bindings module bindings names (j + 1)
+
+collect_test module items i item ~>
+  push module["tests"] item
+  process_consts_tests module items (i + 1)
+
+# ---------- entry ----------
+run_program path args ~>
+  state = make_interp nap
+  module = load_file state path?
+  if not has module["globals"] "main" then make_tag "err" "no main function" else apply_function module["globals"]["main"] [args] {} [] module 0
+
+run_tests path ~>
+  state = make_interp nap
+  module = load_file state path?
+  failed = run_test_list module 0 0
+  text (len module["tests"] - failed) ++ "/" ++ text (len module["tests"]) ++ " tests passed" ~> kana
+  make_tag "ok" (if failed > 0 then 1 else 0)
+
+run_test_list module i failed ~>
+  if i >= len module["tests"] then failed else run_one_test module i failed
+
+run_one_test module i failed ~>
+  item = module["tests"][i]
+  result = eval_node item["b"] [] module false
+  if is_tagged result "ok" and tagged_value result = true then test_passed module i failed item else test_failed module i failed item result
+
+test_passed module i failed item ~>
+  "ok " ++ item["a"] ~> kana
+  run_test_list module (i + 1) failed
+
+test_failed module i failed item result ~>
+  "FAIL " ++ item["a"] ~> kana
+  run_test_list module (i + 1) (failed + 1)
+
+main args ~>
+  if args = [] then usage nap else if args[0] = "test" then finish (run_tests args[1]) else finish (run_program args[0] (slice args 1 (len args)))
+
+usage _ ~>
+  "usage: stage1.kalang program.kalang [args...]" ~> kana
+  1
+
+finish result ~>
+  if is_tagged result "ok" then finish_ok (tagged_value result) else report_error (tagged_value result)
+
+finish_ok value ~> if kind_of value = "int" then value else 0
+
+report_error msg ~>
+  "kalang: " ++ msg ~> kana
+  1

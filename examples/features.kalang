@@ -1,0 +1,46 @@
+# a tour of the stage0 core
+greet name punct="!" ~> "hello {name}{punct}"
+
+classify
+  0..9 ~> "digit"
+  _ ~> "other"
+
+greet_dict {"name" name} ~> "hello {name}"
+
+starts
+  "h" ++ rest ~> "starts with h: {rest}"
+  _ ~> "no h"
+
+load_it path ~> read path?
+
+describe
+  ok text ~> "read: {text}"
+  err msg ~> "failed"
+
+count_down
+  0 acc ~> acc
+  n acc ~> count_down (n - 1) (acc + 1)
+
+test "greet default" ~> greet "kana" = "hello kana!"
+test "classify" ~> classify 7 = "digit"
+test "tail recursion" ~> count_down 100000 0 = 100000
+
+main args ~>
+  greet punct="?" name="kana" ~> kana
+  classify 42 ~> kana
+  greet_dict {"name" "kalang"} ~> kana
+  starts "hello" ~> kana
+  describe (load_it "no-such-file.txt") ~> kana
+  xs = map (x ~> x * 2) 1..5
+  xs ~> kana
+  filter (x ~> x % 2 = 0) xs ~> kana
+  [a b] = [1 2]
+  a + b ~> kana
+  d = {"age" 3}
+  d["age"] = 4
+  d ~> kana
+  count_down 100000 0 ~> kana
+  """
+  multi
+  line
+  """ ~> kana

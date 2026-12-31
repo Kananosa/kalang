@@ -1,0 +1,5 @@
+use "lib/math.kalang"
+
+main args ~>
+  math.fact 6 ~> kana
+  map math.square 1..4 ~> kana
