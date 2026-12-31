@@ -1,4 +1,4 @@
-# a tour of the stage0 core
+# a tour of the core language
 greet name punct="!" ~> "hello {name}{punct}"
 
 classify

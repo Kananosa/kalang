@@ -1,0 +1,2 @@
+bootstrap/*.c linguist-generated=true
+runtime.c linguist-vendored=true

@@ -1,0 +1,207 @@
+# kalang fmt, written in kalang.
+# Reindents to 2-space levels, aligns ~> arrows within a rule group,
+# collapses blank lines, blank line between definitions. Idempotent;
+# refuses files that do not parse. Triple-quoted contents untouched.
+# Usage: kalang fmt file.kalang
+
+use "kalang.kalang"
+
+starts_with s prefix ~> slice s 0 (len prefix) = prefix
+
+find_sub s sub i ~>
+  if i + len sub > len s then 0 - 1 else if slice s i (i + len sub) = sub then i else find_sub s sub (i + 1)
+
+repeat_str s n ~> if n <= 0 then "" else s ++ repeat_str s (n - 1)
+
+pad_right s width ~> s ++ repeat_str " " (width - len s)
+
+scan_ident_end s i ~>
+  if i < len s and kalang.is_ident_char (s[i]) then scan_ident_end s (i + 1) else i
+
+word_at_start text word ~>
+  starts_with text word and (len text = len word or not (kalang.is_ident_char (text[len word])))
+
+is_top_level_start text ~>
+  if word_at_start text "preset" or word_at_start text "use" or word_at_start text "test" then true else if starts_with text "[" then (find_sub text "] =" 0) >= 0 else if starts_with text "{{" then (find_sub text "}} =" 0) >= 0 else ident_top_start text
+
+ident_top_start text ~>
+  if len text = 0 or not (kalang.is_alpha (text[0])) then false else ident_top_rest text (scan_ident_end text 0)
+
+ident_top_rest text name_end ~>
+  rest = kalang.trim_left (slice text name_end (len text))
+  if rest = "" then true else if starts_with rest ":" then true else if starts_with rest "=" and not (starts_with rest "==") then true else arrow_top_start text rest
+
+arrow_top_start text rest ~>
+  arrow = find_sub text "~>" 0
+  eq = find_sub text "=" 0
+  arrow > 0 and (eq < 0 or arrow < eq) and not (starts_with rest "=")
+
+normalize_annotation text ~>
+  if len text = 0 or not (kalang.is_alpha (text[0])) then text else normalize_annotation_rest text (scan_ident_end text 0)
+
+normalize_annotation_rest text name_end ~>
+  rest = slice text name_end (len text)
+  trimmed = kalang.trim_left rest
+  if starts_with trimmed ":" and not (starts_with trimmed "::") then slice text 0 name_end ++ ":" ++ slice trimmed 1 (len trimmed) else text
+
+make_entry level text kind ~>
+  d = {}
+  d["level"] = level
+  d["text"] = text
+  d["kind"] = kind
+  d
+
+push_entry state level text kind ~>
+  push state["out"] (make_entry level text kind)
+  state
+
+push_blank state ~>
+  if state["out"] = [] or state["out"][len state["out"] - 1]["kind"] = "blank" then state else push_entry state 0 "" "blank"
+
+pop_stack state indent ~>
+  if state["stack"] = [] or state["stack"][len state["stack"] - 1] <= indent then state else pop_stack_more state indent
+
+pop_stack_more state indent ~>
+  state["stack"] = slice state["stack"] 0 (len state["stack"] - 1)
+  pop_stack state indent
+
+level_for state indent ~>
+  pop_stack state indent
+  if state["stack"] = [] or state["stack"][len state["stack"] - 1] < indent then push state["stack"] indent else nap
+  len state["stack"] - 1
+
+set_in_triple state value ~>
+  state["in_triple"] = value
+  state
+
+fmt_lines state lines i ~>
+  if i >= len lines then state else fmt_line state lines i
+
+fmt_line state lines i ~>
+  expanded = kalang.trim_right (kalang.expand_tabs lines[i])
+  if state["in_triple"] then fmt_raw_line state lines i expanded else fmt_normal_line state lines i expanded
+
+fmt_raw_line state lines i expanded ~>
+  push_entry state (0 - 1) expanded "raw"
+  if (kalang.count_triple expanded 0 0) % 2 = 1 then set_in_triple state false else nap
+  fmt_lines state lines (i + 1)
+
+fmt_normal_line state lines i expanded ~>
+  stripped = trim expanded
+  if stripped = "" then fmt_blank_line state lines i else fmt_content_line state lines i expanded stripped
+
+fmt_blank_line state lines i ~>
+  state["pending_blank"] = true
+  fmt_lines state lines (i + 1)
+
+fmt_content_line state lines i expanded stripped ~>
+  indent = kalang.count_indent expanded
+  level = level_for state indent
+  if starts_with stripped "#" then fmt_comment_line state lines i stripped indent level else fmt_code_line state lines i stripped level
+
+fmt_comment_line state lines i stripped indent level ~>
+  kind = if starts_with stripped "##" then "doc" else "comment"
+  use_level = if indent = 0 then 0 else level
+  if state["pending_blank"] then push_blank state else nap
+  state["pending_blank"] = false
+  push_entry state use_level stripped kind
+  fmt_lines state lines (i + 1)
+
+fmt_code_line state lines i stripped level ~>
+  maybe_blank_before state stripped level
+  state["pending_blank"] = false
+  text = normalize_annotation stripped
+  push_entry state level text "code"
+  if (kalang.count_triple text 0 0) % 2 = 1 then set_in_triple state true else nap
+  fmt_lines state lines (i + 1)
+
+maybe_blank_before state stripped level ~>
+  if level = 0 and not (state["out"] = []) and last_kind state = "code" and is_top_level_start stripped then push_blank state else if state["pending_blank"] then push_blank state else state
+
+last_kind state ~> state["out"][len state["out"] - 1]["kind"]
+
+align_arrows entries i ~>
+  if i >= len entries then entries else align_step entries i
+
+align_step entries i ~>
+  entry = entries[i]
+  if entry["kind"] = "code" and entry["level"] >= 1 and (find_sub entry["text"] " ~> " 0) >= 0 then align_group entries i (group_end entries i entry["level"]) else align_arrows entries (i + 1)
+
+group_end entries i level ~>
+  if i >= len entries then i else if entries[i]["kind"] = "code" and entries[i]["level"] = level and (find_sub entries[i]["text"] " ~> " 0) >= 0 then group_end entries (i + 1) level else i
+
+align_group entries i j ~>
+  width = group_width entries i j 0
+  if j - i > 1 and width <= 40 then align_group_entries entries i j width else nap
+  align_arrows entries j
+
+group_width entries i j width ~>
+  if i >= j then width else group_width entries (i + 1) j (max_int width (find_sub entries[i]["text"] " ~> " 0))
+
+max_int a b ~> if a > b then a else b
+
+align_group_entries entries i j width ~>
+  if i >= j then entries else align_one entries i j width
+
+align_one entries i j width ~>
+  entry = entries[i]
+  arrow = find_sub entry["text"] " ~> " 0
+  left = slice entry["text"] 0 arrow
+  right = slice entry["text"] (arrow + 4) (len entry["text"])
+  entry["text"] = pad_right left width ++ " ~> " ++ right
+  align_group_entries entries (i + 1) j width
+
+render_entries entries i acc ~>
+  if i >= len entries then acc else render_entries entries (i + 1) (push_and acc (render_entry entries[i]))
+
+push_and xs value ~>
+  push xs value
+  xs
+
+render_entry entry ~>
+  if entry["kind"] = "blank" then "" else if entry["kind"] = "raw" then entry["text"] else repeat_str "  " entry["level"] ++ entry["text"]
+
+trim_blank_lines lines ~>
+  trim_trailing (trim_leading lines)
+
+trim_leading lines ~>
+  if lines = [] or not (lines[0] = "") then lines else trim_leading (slice lines 1 (len lines))
+
+trim_trailing lines ~>
+  if lines = [] or not (lines[len lines - 1] = "") then lines else trim_trailing (slice lines 0 (len lines - 1))
+
+fmt_source src ~>
+  state = {}
+  state["out"] = []
+  state["stack"] = []
+  state["in_triple"] = false
+  state["pending_blank"] = false
+  fmt_lines state (split src "\n") 0
+  align_arrows state["out"] 0
+  join "\n" (trim_blank_lines (render_entries state["out"] 0 [])) ++ "\n"
+
+fmt_file path ~>
+  content = read path
+  if kalang.tag_of content = "err" then err ("no such file: " ++ path) else fmt_checked path (kalang.tagged_value content)
+
+fmt_checked path src ~>
+  parsed = kalang.parse_program src
+  if kalang.tag_of parsed = "err" then parsed else fmt_write path src
+
+fmt_write path src ~>
+  written = write path (fmt_source src)
+  if kalang.tag_of written = "err" then err ("cannot write: " ++ path) else ok path
+
+finish result ~>
+  if kalang.tag_of result = "ok" then 0 else report_error (kalang.tagged_value result)
+
+report_error msg ~>
+  "kalang: " ++ msg ~> kana
+  1
+
+main args ~>
+  if len args = 1 then finish (fmt_file args[0]) else usage nap
+
+usage _ ~>
+  "usage: kalang fmt file.kalang" ~> kana
+  1

@@ -1,7 +1,7 @@
-# kalang stage1: the interpreter, written in kalang.
-# Runs on the stage0 seed; interprets kalang programs (core subset).
-# Usage: kalang.py stage1.kalang program.kalang [args...]
-#        kalang.py stage1.kalang test program.kalang
+# kalang interpreter, written in kalang.
+# Interprets kalang programs (core subset).
+# Usage: kalang kalang.kalang program.kalang [args...]
+#        kalang kalang.kalang test program.kalang
 
 # ---------- value constructors ----------
 make_nap _ ~>
@@ -1635,7 +1635,7 @@ main args ~>
   if args = [] then usage nap else if args[0] = "test" then finish (run_tests args[1]) else finish (run_program args[0] (slice args 1 (len args)))
 
 usage _ ~>
-  "usage: stage1.kalang program.kalang [args...]" ~> kana
+  "usage: kalang.kalang program.kalang [args...]" ~> kana
   1
 
 finish result ~>

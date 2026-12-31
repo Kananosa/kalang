@@ -1,8 +1,8 @@
 # kalang compiler, written in kalang: kalang -> C.
 # Reuses the lexer/parser from kalang.kalang; emits runtime.c followed
-# by generated code, the same shape compiler.py emits. Compile the
+# by generated code. Compile the
 # result with gcc/clang to get a native executable:
-#   ./kalang.py compiler.kalang examples/hello.kalang --emit-c hello.c
+#   ./kalang compiler.kalang examples/hello.kalang --emit-c hello.c
 #   gcc -O2 -std=gnu11 -o hello hello.c -lm
 # Options: --emit-c file.c (default: <input>.c), --runtime runtime.c
 

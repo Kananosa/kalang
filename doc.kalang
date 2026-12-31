@@ -1,0 +1,159 @@
+# kalang doc, written in kalang.
+# ## doc comments preceding definitions become Markdown, with
+# signatures and type annotations; tests are listed.
+# Usage: kalang doc file.kalang [output.md]
+
+use "kalang.kalang"
+
+starts_with s prefix ~> slice s 0 (len prefix) = prefix
+
+push_and xs value ~>
+  push xs value
+  xs
+
+scan_ident_end s i ~>
+  if i < len s and kalang.is_ident_char (s[i]) then scan_ident_end s (i + 1) else i
+
+first_ident text ~>
+  if len text = 0 or not (kalang.is_alpha (text[0])) then "" else slice text 0 (scan_ident_end text 0)
+
+collect_docs state lines i ~>
+  if i >= len lines then state else collect_doc_line state lines i (trim lines[i])
+
+collect_doc_line state lines i stripped ~>
+  if starts_with stripped "##" then collect_doc_text state lines i stripped else if stripped = "" then collect_blank state lines i else if starts_with stripped "#" then collect_docs state lines (i + 1) else collect_code_line state lines i stripped
+
+collect_doc_text state lines i stripped ~>
+  push state["pending"] (trim (slice stripped 2 (len stripped)))
+  collect_docs state lines (i + 1)
+
+collect_blank state lines i ~>
+  state["pending"] = []
+  collect_docs state lines (i + 1)
+
+collect_code_line state lines i stripped ~>
+  name = first_ident stripped
+  if not (name = "") and not (state["pending"] = []) and not (has state["docs"] name) then store_doc state name else nap
+  state["pending"] = []
+  collect_docs state lines (i + 1)
+
+store_doc state name ~>
+  state["docs"][name] = state["pending"]
+  state
+
+pattern_text pat ~>
+  kind = pat["kind"]
+  if kind = "pvar" then pat["a"] else if kind = "pwild" then "_" else if kind = "plit" then literal_text pat["a"] else if kind = "prange" then text pat["a"] ++ ".." ++ text pat["b"] else if kind = "plist" then "[" ++ join " " (map pattern_text pat["a"]) ++ "]" else if kind = "pcons" then pattern_text pat["a"] ++ ":" ++ pattern_text pat["b"] else if kind = "pdict" then dict_pattern_text pat["a"] else if kind = "pstrhead" then pattern_text pat["a"] ++ " ++ " ++ pattern_text pat["b"] else if kind = "ptag" then pat["a"] ++ " " ++ pattern_text pat["b"] else "_"
+
+literal_text value ~>
+  if kind value = "string" then "\"" ++ value ++ "\"" else if kalang.is_nap value then "nap" else text value
+
+dict_pattern_text pairs ~>
+  parts = map (pair ~> "\"" ++ pair[0] ++ "\" " ++ pattern_text pair[1]) pairs
+  "{{" ++ join " " parts ++ "}}"
+
+signature name rule ~>
+  params = map (param ~> pattern_text param[0]) rule["a"]
+  base = if params = [] then name else name ++ " " ++ join " " params
+  guarded = if kalang.is_nap rule["b"] then base else base ++ " | ..."
+  guarded ++ " ~> ..."
+
+doc_items state items i ~>
+  if i >= len items then state else doc_item state items i items[i]
+
+doc_item state items i item ~>
+  if item["kind"] = "def" then doc_def state items i item else if item["kind"] = "test" then doc_test state items i item else doc_items state items (i + 1)
+
+doc_test state items i item ~>
+  push state["out"] ("- test: " ++ item["a"])
+  push state["out"] ""
+  doc_items state items (i + 1)
+
+doc_def state items i item ~>
+  name = item["a"]
+  if has state["seen"] name or starts_with name "_" then doc_items state items (i + 1) else doc_def_fresh state items i item name
+
+doc_def_fresh state items i item name ~>
+  state["seen"][name] = true
+  push state["out"] ("## " ++ name)
+  push state["out"] ""
+  doc_annotation state item name
+  push state["out"] "```kalang"
+  append_signatures state name item["b"] 0
+  push state["out"] "```"
+  push state["out"] ""
+  doc_text state name
+  doc_items state items (i + 1)
+
+doc_annotation state item name ~>
+  if kalang.is_nap item["c"] then state else doc_annotation_line state item name
+
+doc_annotation_line state item name ~>
+  ann = item["c"]
+  push state["out"] ("`" ++ name ++ ": " ++ join " " ann[1] ++ " ~> " ++ ann[2] ++ "`")
+  push state["out"] ""
+  state
+
+append_signatures state name rules i ~>
+  if i >= len rules then state else append_signature state name rules i
+
+append_signature state name rules i ~>
+  push state["out"] (signature name rules[i])
+  append_signatures state name rules (i + 1)
+
+doc_text state name ~>
+  if has state["docs"] name then append_doc_lines state state["docs"][name] 0 else state
+
+append_doc_lines state lines i ~>
+  if i >= len lines then push_and state["out"] "" else append_doc_line state lines i
+
+append_doc_line state lines i ~>
+  push state["out"] lines[i]
+  append_doc_lines state lines (i + 1)
+
+trim_trailing lines ~>
+  if lines = [] or not (lines[len lines - 1] = "") then lines else trim_trailing (slice lines 0 (len lines - 1))
+
+doc_source src module_name ~>
+  parsed = kalang.parse_program src
+  if kalang.tag_of parsed = "err" then parsed else ok (render_doc src module_name (kalang.tagged_value parsed))
+
+render_doc src module_name items ~>
+  state = {}
+  state["docs"] = {}
+  state["pending"] = []
+  collect_docs state (split src "\n") 0
+  state["seen"] = {}
+  state["out"] = ["# " ++ module_name] ++ [""]
+  doc_items state items 0
+  join "\n" (trim_trailing state["out"]) ++ "\n"
+
+doc_file path ~>
+  content = read path
+  if kalang.tag_of content = "err" then err ("no such file: " ++ path) else doc_source (kalang.tagged_value content) (kalang.basename_noext path)
+
+run_doc args ~>
+  result = doc_file args[0]
+  if kalang.tag_of result = "err" then report_error (kalang.tagged_value result) else emit_doc args (kalang.tagged_value result)
+
+emit_doc args text ~>
+  if len args > 1 then write_doc args[1] text else print_doc text
+
+print_doc text ~>
+  slice text 0 (len text - 1) ~> kana
+  0
+
+write_doc path text ~>
+  written = write path text
+  if kalang.tag_of written = "err" then report_error ("cannot write: " ++ path) else 0
+
+report_error msg ~>
+  "kalang: " ++ msg ~> kana
+  1
+
+main args ~>
+  if len args = 1 or len args = 2 then run_doc args else usage nap
+
+usage _ ~>
+  "usage: kalang doc file.kalang [output.md]" ~> kana
+  1

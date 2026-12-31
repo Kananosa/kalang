@@ -1,7 +1,5 @@
-__pycache__/
-*.pyc
+.kalang-cache/
 SPEC.md
 hello
 kalang-native
 kalang-compiler
-*.c.bak

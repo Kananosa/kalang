@@ -10,29 +10,43 @@ and two generations of the compiler emit byte-identical C:
 ./kalang kalang.kalang kalang.kalang examples/hello.kalang Kananosa
 ```
 
-That double layer takes about 85 seconds; compiled to native code,
-about 4. A language quiet enough to read, deep enough to carry itself.
+That double layer takes about 4 seconds. A language quiet enough to
+read, deep enough to carry itself.
+
+## Bootstrap
+
+The generated C for the interpreter and compiler lives in `bootstrap/`.
+The launcher builds native binaries from it with a C compiler on first
+use and caches them in `.kalang-cache/`:
+
+```sh
+./kalang examples/hello.kalang Kananosa
+```
+
+That is the whole setup: a C compiler (`cc`, gcc, or clang) and `sh`.
+From there the native compiler compiles kalang programs, including
+itself, with nothing else in the loop.
 
 ## Toolchain
 
 - `kalang fmt` — reindent, align `~>` arrows, collapse blank lines
 - `kalang doc` — `##` doc comments to Markdown
-- `kalang compile` — native executable (kalang -> C -> gcc);
-  `--kalang-compiler` uses the compiler written in kalang
-- `kalang build` — bundle a program and its modules into one file
+- `kalang compile` — native executable (kalang -> C -> cc)
+- `kalang build` — same native executable, built in one step
 - `kalang test` — run the `test` blocks built into the language
-- A REPL with did-you-mean errors and unused/unreachable warnings
 
 ```sh
 ./kalang examples/hello.kalang Kananosa
+./kalang test examples/features.kalang
+./kalang fmt file.kalang
+./kalang doc examples/hello.kalang
 ./kalang compile examples/hello.kalang -o hello && ./hello Kananosa
 ./kalang compile kalang.kalang -o kalang-native
 ./kalang compile compiler.kalang -o kalang-compiler
+./tests/run_tests.sh
 ```
 
-Compiling needs a C compiler. Compiled programs stand alone, and the
-native compiler compiles kalang programs, including itself, with
-nothing else in the loop.
+Compiled programs stand alone.
 
 ## The language
 

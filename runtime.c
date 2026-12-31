@@ -1,13 +1,12 @@
 /* kalang native runtime.
  *
  * Compiled kalang programs are a single C file: this runtime followed by
- * generated code. No Python is involved at run time.
+ * generated code. Compiled programs stand alone.
  *
  * Values are tagged structs. Heap objects (strings, lists, dicts,
  * tagged ok/err, functions) are allocated and never freed: a deliberate
  * arena/leak policy for a toy language. Integers are signed 64-bit;
- * overflow is a runtime error (the seed interpreter has arbitrary
- * precision integers, compiled programs do not).
+ * overflow is a runtime error.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -314,7 +313,7 @@ static void k_buf_add(KBuf *b, const char *s, size_t n) {
 }
 static void k_buf_adds(KBuf *b, const char *s) { k_buf_add(b, s, strlen(s)); }
 
-/* Python-repr-style float: shortest round-trip, 1.0 not 1,
+/* Repr-style float: shortest round-trip, 1.0 not 1,
    fixed notation for exponents in [-4, 16), scientific outside. */
 static void k_format_float(char *out, size_t outsz, double f) {
     if (isinf(f)) { snprintf(out, outsz, "%s", f > 0 ? "inf" : "-inf"); return; }
@@ -373,7 +372,7 @@ static void k_show_into(KBuf *b, Value v, int quoted) {
         case K_INT: snprintf(tmp, sizeof tmp, "%lld", (long long)v.i); k_buf_adds(b, tmp); break;
         case K_FLOAT: k_format_float(tmp, sizeof tmp, v.f); k_buf_adds(b, tmp); break;
         case K_DURATION: {
-            /* seed: f"{seconds}s" with Python float str */
+            /* duration text: "<seconds>s" */
             k_format_float(tmp, sizeof tmp, v.f);
             k_buf_adds(b, tmp); k_buf_adds(b, "s");
             break;

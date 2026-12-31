@@ -1,2 +1,158 @@
 #!/bin/sh
-exec python3 "$(dirname "$0")/kalang.py" "$@"
+# kalang launcher. Builds the native interpreter/compiler from the
+# generated C in bootstrap/ on first use (cached in .kalang-cache/),
+# then dispatches subcommands. Needs only a C compiler.
+set -eu
+
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+CC=${CC:-cc}
+CACHE="$ROOT/.kalang-cache"
+if ! mkdir -p "$CACHE" 2>/dev/null; then
+    CACHE=$(mktemp -d "${TMPDIR:-/tmp}/kalang-cache.XXXXXX")
+fi
+
+build_c() {
+    # build_c <source.c> <output>
+    if [ ! -x "$2" ] || [ "$1" -nt "$2" ]; then
+        echo "kalang: building $(basename "$2")..." >&2
+        tmp="$2.tmp.$$"
+        "$CC" -O1 -std=gnu11 -o "$tmp" "$1" -lm
+        mv "$tmp" "$2"
+    fi
+}
+
+ensure_interpreter() {
+    build_c "$ROOT/bootstrap/kalang.c" "$CACHE/kalang-native"
+}
+
+ensure_compiler() {
+    build_c "$ROOT/bootstrap/compiler.c" "$CACHE/kalang-compiler"
+}
+
+ensure_tool() {
+    # ensure_tool <name>: compile <name>.kalang to a native tool
+    tool_src="$ROOT/$1.kalang"
+    tool_bin="$CACHE/kalang-$1"
+    if [ ! -x "$tool_bin" ] || [ "$tool_src" -nt "$tool_bin" ] \
+        || [ "$ROOT/kalang.kalang" -nt "$tool_bin" ] \
+        || [ "$ROOT/runtime.c" -nt "$tool_bin" ]; then
+        ensure_compiler
+        echo "kalang: building kalang-$1..." >&2
+        if ! "$CACHE/kalang-compiler" "$tool_src" \
+            --emit-c "$CACHE/$1.c" --runtime "$ROOT/runtime.c" \
+            >"$CACHE/$1.log" 2>&1; then
+            cat "$CACHE/$1.log" >&2
+            exit 1
+        fi
+        tmp="$tool_bin.tmp.$$"
+        "$CC" -O1 -std=gnu11 -o "$tmp" "$CACHE/$1.c" -lm
+        mv "$tmp" "$tool_bin"
+    fi
+}
+
+usage() {
+    cat <<'EOF'
+usage: kalang file.kalang [args...]
+       kalang test file.kalang
+       kalang fmt file.kalang
+       kalang doc file.kalang [output.md]
+       kalang compile file.kalang [-o output] [--emit-c file.c]
+       kalang build file.kalang [-o output]
+EOF
+}
+
+compile_program() {
+    # compile_program <verb> <args...>
+    verb=$1; shift
+    input=""
+    output=""
+    emit_c=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -o)
+                [ $# -ge 2 ] || { echo "kalang: missing value for -o" >&2; exit 1; }
+                output=$2; shift 2 ;;
+            --emit-c)
+                [ $# -ge 2 ] || { echo "kalang: missing value for --emit-c" >&2; exit 1; }
+                emit_c=$2; shift 2 ;;
+            --kalang-compiler)
+                shift ;;
+            -*)
+                echo "kalang: unknown compile argument: $1" >&2; exit 1 ;;
+            *)
+                if [ -n "$input" ]; then
+                    echo "kalang: unknown compile argument: $1" >&2; exit 1
+                fi
+                input=$1; shift ;;
+        esac
+    done
+    if [ -z "$input" ]; then
+        echo "usage: kalang $verb file.kalang [-o output]" >&2
+        exit 1
+    fi
+    if [ -z "$output" ]; then
+        base=$(basename "$input")
+        output=${base%.*}
+    fi
+    ensure_compiler
+    tmp_c=""
+    if [ -z "$emit_c" ]; then
+        tmp_c=$(mktemp "${TMPDIR:-/tmp}/kalang-compile.XXXXXX.c")
+        emit_c=$tmp_c
+    fi
+    compiler_log=$(mktemp "${TMPDIR:-/tmp}/kalang-compiler.XXXXXX.log")
+    if ! "$CACHE/kalang-compiler" "$input" --emit-c "$emit_c" \
+            --runtime "$ROOT/runtime.c" >"$compiler_log" 2>&1; then
+        cat "$compiler_log" >&2
+        rm -f "$compiler_log"
+        [ -n "$tmp_c" ] && rm -f "$tmp_c"
+        exit 1
+    fi
+    rm -f "$compiler_log"
+    if ! "$CC" -O1 -std=gnu11 -o "$output" "$emit_c" -lm; then
+        [ -n "$tmp_c" ] && rm -f "$tmp_c"
+        echo "kalang: C compilation failed" >&2
+        exit 1
+    fi
+    [ -n "$tmp_c" ] && rm -f "$tmp_c"
+    if [ "$verb" = "build" ]; then
+        echo "built $output"
+    else
+        echo "compiled $output"
+    fi
+}
+
+cmd=${1:-}
+case "$cmd" in
+    ""|-h|--help|help)
+        usage
+        [ -n "$cmd" ] || exit 1
+        ;;
+    fmt)
+        shift
+        ensure_tool fmt
+        exec "$CACHE/kalang-fmt" "$@"
+        ;;
+    doc)
+        shift
+        ensure_tool doc
+        exec "$CACHE/kalang-doc" "$@"
+        ;;
+    test)
+        shift
+        if [ $# -lt 1 ]; then
+            echo "usage: kalang test file.kalang" >&2
+            exit 1
+        fi
+        ensure_interpreter
+        exec "$CACHE/kalang-native" test "$1"
+        ;;
+    compile|build)
+        verb=$cmd; shift
+        compile_program "$verb" "$@"
+        ;;
+    *)
+        ensure_interpreter
+        exec "$CACHE/kalang-native" "$@"
+        ;;
+esac
