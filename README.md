@@ -20,6 +20,7 @@ The launcher builds native binaries from it with a C compiler on first
 use and caches them in `.kalang-cache/`:
 
 ```sh
+chmod +x kalang tests/run_tests.sh
 ./kalang examples/hello.kalang Kananosa
 ```
 
